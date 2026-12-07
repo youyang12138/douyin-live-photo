@@ -1,0 +1,593 @@
+#!/usr/bin/env node
+/* ============================================================================
+ *  抖音图文实况 → Motion Photo 一键提取（单文件版）
+ *
+ *  用法:
+ *    node douyin_live.js                       # 交互式，粘贴链接回车
+ *    node douyin_live.js "<抖音链接>"          # 直接跑
+ *    node douyin_live.js "<抖音链接>" <输出目录>
+ *
+ *  流程: 解析短链 → 浏览器加载 PC 站 note 页 → 从 SSR 提取图片项
+ *        → 会话内下载无水印静图 + 实况视频 → WebP 转 JPG
+ *        → ffmpeg 重封装 faststart → 合成 Motion Photo (MVIMG_xx.jpg)
+ * ==========================================================================*/
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const https = require('https');
+const readline = require('readline');
+const { spawnSync } = require('child_process');
+
+/* Playwright 可能装在上级目录的 node_modules（工作区根），
+ * 逐级向上找，找不到再报错，避免必须固定目录结构。
+ * 用 createRequire 而不是裸 require：打包成单文件 .exe（Node SEA）后
+ * 裸 require 只能加载内置模块，必须靠真实路径解析 node_modules。 */
+function loadPlaywright() {
+  const { createRequire } = require('module');
+  const roots = [];
+  if (process.env.PLAYWRIGHT_DIR) roots.push(process.env.PLAYWRIGHT_DIR);
+  try { roots.push(__dirname); } catch (e) {}
+  roots.push(path.dirname(process.execPath));
+  roots.push(process.cwd());
+
+  const tries = [];
+  for (const r of roots) {
+    let dir = r;
+    for (let i = 0; i < 6; i++) {
+      const cand = path.join(dir, 'node_modules', 'playwright');
+      tries.push(cand);
+      try { return createRequire(path.join(dir, 'noop.js'))(cand); } catch (e) {}
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  console.error(
+    '\x1b[31m找不到 playwright。\x1b[0m\n' +
+      '请在程序所在目录（或其上级）执行:  npm i playwright && npx playwright install chromium\n' +
+      '或设置环境变量 PLAYWRIGHT_DIR 指向含 node_modules 的目录。',
+  );
+  process.exit(1);
+}
+const { chromium } = loadPlaywright();
+
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+/* ------------------------------ 小工具 ---------------------------------- */
+const C = {
+  reset: '\x1b[0m', dim: '\x1b[2m', bold: '\x1b[1m',
+  red: '\x1b[31m', green: '\x1b[32m', yellow: '\x1b[33m', cyan: '\x1b[36m',
+};
+const log = (...a) => console.log(...a);
+const step = (n, t) => log(`\n${C.cyan}==[${n}]${C.reset} ${C.bold}${t}${C.reset}`);
+const ok = (m) => log(`  ${C.green}✔${C.reset} ${m}`);
+const warn = (m) => log(`  ${C.yellow}!${C.reset} ${m}`);
+const bad = (m) => log(`  ${C.red}✘${C.reset} ${m}`);
+const kb = (n) => Math.round(n / 1024) + 'KB';
+
+function findFfmpeg() {
+  const cands = [];
+  if (process.env.FFMPEG) cands.push(process.env.FFMPEG);
+  cands.push(
+    path.join(__dirname, 'ffmpeg.exe'),
+    path.join(__dirname, 'bin', 'ffmpeg.exe'),
+    path.join(__dirname, 'tools', 'ffmpeg.exe'),
+    'C:/ffmpeg/bin/ffmpeg.exe',
+  );
+  for (const p of cands) {
+    try { if (fs.existsSync(p)) return p; } catch (e) {}
+  }
+  // 退而求其次：PATH 里找
+  const r = spawnSync(process.platform === 'win32' ? 'where' : 'which', ['ffmpeg'], { encoding: 'utf8' });
+  if (r.status === 0 && r.stdout) {
+    const first = r.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)[0];
+    if (first && fs.existsSync(first)) return first;
+  }
+  return null;
+}
+
+/* --------------------------- 1. 解析短链 -------------------------------- */
+function headLocation(url, depth = 0) {
+  return new Promise((resolve) => {
+    if (depth > 6) return resolve(null);
+    const req = https.request(
+      url,
+      { method: 'GET', headers: { 'User-Agent': UA, Accept: '*/*' }, timeout: 25000 },
+      (res) => {
+        const loc = res.headers.location;
+        res.resume();
+        if (loc) return resolve(new URL(loc, url).href);
+        resolve(url);
+      },
+    );
+    req.on('error', () => resolve(null));
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+    req.end();
+  });
+}
+
+async function resolveAwemeId(input) {
+  // 支持直接粘贴整段分享文案："7.43 复制打开抖音... https://v.douyin.com/xxxx/ 03/12"
+  const urlM = input.match(/https?:\/\/[^\s"'<>，。、]+/i);
+  if (urlM) input = urlM[0];
+
+  // 已经带 ID 的情况
+  let m = input.match(/(?:note|slides|video)\/(\d{10,})/);
+  if (m) return m[1];
+  m = input.match(/[?&]modal_id=(\d{10,})/);
+  if (m) return m[1];
+
+  let url = input.trim();
+  if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
+  let cur = url;
+  for (let i = 0; i < 6; i++) {
+    const next = await headLocation(cur);
+    if (!next) break;
+    cur = next;
+    const mm = cur.match(/(?:note|slides|video)\/(\d{10,})/);
+    if (mm) return mm[1];
+    const mm2 = cur.match(/modal_id=(\d{10,})/);
+    if (mm2) return mm2[1];
+  }
+  // 最后从整串里兜底抓一个长数字
+  const any = cur.match(/(\d{18,20})/);
+  return any ? any[1] : null;
+}
+
+/* 从剪贴板读取（Windows: PowerShell Get-Clipboard） */
+function readClipboard() {
+  if (process.platform !== 'win32') return '';
+  const r = spawnSync(
+    'powershell',
+    ['-NoProfile', '-Command', 'Get-Clipboard -Raw'],
+    { encoding: 'utf8', maxBuffer: 1 << 24 },
+  );
+  return r.status === 0 && r.stdout ? r.stdout.trim() : '';
+}
+
+/* 解析 tplv 规格里的宽高，用于挑最大分辨率。
+ * 注意：地址里没有 :宽:高 时（tplv-dy-aweme-images:q75.webp / ~noop.jpeg）
+ * 代表「原图」，优先级最高，不能当成 0 处理。 */
+function specSize(u) {
+  const m = u.match(/tplv-[^:?&]*:(\d+):(\d+)/);
+  return m ? { w: +m[1], h: +m[2], orig: false } : { w: 0, h: 0, orig: true };
+}
+/* 排序权重：原图 > 分辨率大者 > jpeg 优先（免二次转码）；带水印的排最后 */
+function specRank(u) {
+  const s = specSize(u);
+  let r = s.orig ? 1e7 : s.w * 10000;
+  if (u.includes('.jpeg')) r += 1;
+  if (/dy-water-v10/.test(u)) r -= 5e8;
+  return r;
+}
+
+/* 带重试的会话内 GET */
+async function fetchBuf(ctx, url, minLen, tries = 3) {
+  for (let t = 0; t < tries; t++) {
+    try {
+      const resp = await ctx.request.get(url, {
+        headers: { Referer: 'https://www.douyin.com/', 'User-Agent': UA },
+        timeout: 60000,
+      });
+      if (resp.status() !== 200) continue;
+      const buf = await resp.body();
+      if (buf.length >= minLen) return buf;
+    } catch (e) {}
+    await new Promise((r) => setTimeout(r, 600 * (t + 1)));
+  }
+  return null;
+}
+function normalize(html) {
+  // 注意：整串 decodeURIComponent 会在遇到非法 % 序列时抛 URIError，
+  // 所以只对「连续的 %XX 片段」逐段解码，出错就保留原样（等同 Python 的 unquote）。
+  const unescaped = html.replace(/\\u0026/g, '&').replace(/\\"/g, '"').replace(/\\\//g, '/');
+  return unescaped.replace(/(?:%[0-9A-Fa-f]{2})+/g, (m) => {
+    try { return decodeURIComponent(m); } catch (e) { return m; }
+  });
+}
+
+const IMG_URI_RE = /(tos-cn-i-[a-z0-9-]+\/[A-Za-z0-9]+)~(tplv-dy-aweme-images[^?&"\s]*)/g;
+const URL_RE = /https:\/\/[^"\\\s]+/g;
+
+function extractItems(html) {
+  html = normalize(html);
+
+  // 全页按图片 uri 收集所有图片地址（不含视频）。
+  // 关键：原图地址 ~noop.jpeg 往往出现在块外的封面字段里，
+  // 只在 clipType 块内找会漏掉它，导致只能拿到 1440p 规格图。
+  const globalByUri = new Map();
+  for (const u of html.match(URL_RE) || []) {
+    const m = u.match(/(tos-cn-i-[a-z0-9-]+\/[A-Za-z0-9]+)~/);
+    if (!m) continue;
+    if (!/dy-aweme-images|~noop\.|dy-water-v10/.test(u)) continue;
+    const k = m[1];
+    if (!globalByUri.has(k)) globalByUri.set(k, []);
+    const arr = globalByUri.get(k);
+    if (!arr.includes(u)) arr.push(u);
+  }
+
+  const anchors = [...html.matchAll(/"clipType"\s*:\s*\d+/g)].map((m) => m.index);
+  const results = [];
+
+  for (let idx = 0; idx < anchors.length; idx++) {
+    const endPos = anchors[idx];
+    const start = idx > 0 ? anchors[idx - 1] : Math.max(0, endPos - 12000);
+    const blk = html.slice(start, endPos + 200);
+
+    const grab = (key, src) => {
+      const m = src.match(new RegExp('"' + key + '"\\s*:\\s*(\\d+)'));
+      return m ? parseInt(m[1], 10) : null;
+    };
+    const vm = blk.match(/"video"\s*:\s*\{/);
+    const vblk = vm ? blk.slice(vm.index) : blk;
+
+    const uriM = blk.match(/"uri"\s*:\s*"(tos-cn-i-[^"]+)"/);
+    const uri = uriM ? uriM[1] : null;
+
+    // 候选来源（都按本块 uri 过滤，避免串到相邻图片）：
+    //   ~tplv-dy-aweme-images*      规格图，无水印
+    //   ~noop.jpeg                  原图（biz_tag=pcweb_cover），无水印 —— 画质最好
+    //   ~tplv-dy-water-v10:...      带水印，仅作兜底
+    const allUrls = (blk.match(URL_RE) || []).filter((u) => uri === null || u.includes(uri));
+    const pick = (re) => [...new Set(allUrls.filter((u) => re.test(u)))];
+    const blockUrls = [...pick(/dy-aweme-images/), ...pick(/~noop\./), ...pick(/dy-water-v10/)];
+    const globalUrls = uri ? globalByUri.get(uri) || [] : [];
+    const image_urls = [...new Set([...blockUrls, ...globalUrls])];
+    const video_urls = [...new Set((blk.match(URL_RE) || []).filter((u) => u.includes('douyinvod')))];
+    const play_api = [...new Set((blk.match(URL_RE) || []).filter((u) => u.includes('/aweme/v1/play/')))];
+
+    results.push({
+      uri,
+      image_urls,
+      video_urls,
+      play_api,
+      width: grab('width', vblk) || grab('width', blk),
+      height: grab('height', vblk) || grab('height', blk),
+      duration: grab('duration', vblk) || grab('duration', blk),
+      clip_type: grab('clipType', blk),
+      live_photo_type: grab('livePhotoType', blk),
+    });
+  }
+  return results;
+}
+
+/* ------------------- 5. WebP → JPG（浏览器 canvas） --------------------- */
+async function webpToJpg(page, dir) {
+  const files = fs.readdirSync(dir).filter((f) => f.endsWith('.webp'));
+  for (const f of files) {
+    const src = path.join(dir, f);
+    const b64 = fs.readFileSync(src).toString('base64');
+    const out = await page.evaluate(async (d) => {
+      const im = new Image();
+      im.src = 'data:image/webp;base64,' + d;
+      await new Promise((res, rej) => {
+        im.onload = res;
+        im.onerror = () => rej(new Error('decode'));
+        setTimeout(() => rej(new Error('timeout')), 20000);
+      });
+      const c = document.createElement('canvas');
+      c.width = im.naturalWidth;
+      c.height = im.naturalHeight;
+      c.getContext('2d').drawImage(im, 0, 0);
+      return {
+        w: im.naturalWidth,
+        h: im.naturalHeight,
+        jpg: c.toDataURL('image/jpeg', 0.95).split(',')[1],
+      };
+    }, b64);
+    const dst = src.replace(/\.webp$/, '.jpg');
+    fs.writeFileSync(dst, Buffer.from(out.jpg, 'base64'));
+    fs.unlinkSync(src);
+    ok(`${path.basename(dst)} ${out.w}x${out.h} ${kb(fs.statSync(dst).size)}`);
+  }
+}
+
+/* ------------------- 6. 合成 Motion Photo（纯 JS） ---------------------- */
+const XMP_NS = Buffer.from('http://ns.adobe.com/xap/1.0/\x00', 'latin1');
+
+function jpegSegments(buf) {
+  const segs = [];
+  let i = 2;
+  const n = buf.length;
+  while (i < n - 1) {
+    if (buf[i] !== 0xff) break;
+    const m = buf[i + 1];
+    if (m === 0xda) { segs.push([m, i, n]); break; }
+    if (m === 0xd8 || m === 0xd9 || (m >= 0xd0 && m <= 0xd7)) {
+      segs.push([m, i, i + 2]);
+      i += 2;
+      continue;
+    }
+    const L = (buf[i + 2] << 8) | buf[i + 3];
+    segs.push([m, i, i + 2 + L]);
+    i += 2 + L;
+  }
+  return segs;
+}
+
+function buildXmp(videoOffset, videoLength, imageLength, presentation = 0) {
+  const xmp = `<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="MotionPhotoBuilder">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:GCamera="http://ns.google.com/photos/1.0/camera/"
+    xmlns:Container="http://ns.google.com/photos/1.0/container/"
+    xmlns:Item="http://ns.google.com/photos/1.0/container/item/"
+   GCamera:MicroVideo="1"
+   GCamera:MicroVideoVersion="1"
+   GCamera:MicroVideoOffset="${videoOffset}"
+   GCamera:MicroVideoPresentationTimestampUs="${presentation}">
+   <Container:Directory>
+    <rdf:Seq>
+     <rdf:li rdf:parseType="Resource">
+      <Container:Item
+       Item:Mime="image/jpeg"
+       Item:Semantic="Primary"
+       Item:Length="${imageLength}"
+       Item:Padding="0"/>
+     </rdf:li>
+     <rdf:li rdf:parseType="Resource">
+      <Container:Item
+       Item:Mime="video/mp4"
+       Item:Semantic="MotionPhoto"
+       Item:Length="${videoLength}"
+       Item:Padding="0"/>
+     </rdf:li>
+    </rdf:Seq>
+   </Container:Directory>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>`;
+  return Buffer.from(xmp, 'utf8');
+}
+
+function app1Xmp(xmp) {
+  const payload = Buffer.concat([XMP_NS, xmp]);
+  if (payload.length + 2 > 0xffff) throw new Error('XMP 过大，超出 APP1 长度上限');
+  const head = Buffer.alloc(4);
+  head[0] = 0xff; head[1] = 0xe1;
+  head.writeUInt16BE(payload.length + 2, 2);
+  return Buffer.concat([head, payload]);
+}
+
+function injectXmp(jpg, xmpSeg) {
+  const parts = [Buffer.from([0xff, 0xd8]), xmpSeg];
+  for (const [m, s, e] of jpegSegments(jpg)) {
+    if (m === 0xe1) {
+      const L = (jpg[s + 2] << 8) | jpg[s + 3];
+      if (jpg.slice(s + 4, s + 4 + XMP_NS.length).equals(XMP_NS)) continue; // 丢旧 XMP
+    }
+    parts.push(jpg.slice(s, e));
+  }
+  return Buffer.concat(parts);
+}
+
+function isFaststart(mp4) {
+  const moov = mp4.indexOf('moov');
+  const mdat = mp4.indexOf('mdat');
+  return moov === -1 || mdat === -1 || moov < mdat;
+}
+
+function buildMotionPhoto(coverPath, videoPath, outPath) {
+  const jpg = fs.readFileSync(coverPath);
+  if (jpg[0] !== 0xff || jpg[1] !== 0xd8) throw new Error('封面不是 JPEG');
+  const mp4 = fs.readFileSync(videoPath);
+  const vlen = mp4.length;
+
+  let body = injectXmp(jpg, app1Xmp(buildXmp(vlen, vlen, 0)));
+  const imgLen = body.length;
+  body = injectXmp(jpg, app1Xmp(buildXmp(vlen, vlen, imgLen)));
+  if (body.length !== imgLen) {
+    body = injectXmp(jpg, app1Xmp(buildXmp(vlen, vlen, body.length)));
+  }
+  const blob = Buffer.concat([body, mp4]);
+  fs.writeFileSync(outPath, blob);
+  return { imagePart: body.length, videoLen: vlen, total: blob.length, faststart: isFaststart(mp4) };
+}
+
+/* ------------------------------ 主流程 ---------------------------------- */
+async function main() {
+  const args = process.argv.slice(2);
+  let link = args[0];
+  let outArg = args[1];
+
+  if (!link) {
+    // 优先：剪贴板里已经有链接就直接用（最省事的一键体验）
+    const clip = readClipboard();
+    if (clip && /https?:\/\/[^\s]*douyin\.com/i.test(clip)) {
+      log(`${C.dim}检测到剪贴板链接，直接使用${C.reset}`);
+      link = clip;
+    }
+  }
+
+  if (!link) {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    link = await new Promise((r) =>
+      rl.question(`${C.bold}粘贴抖音分享文案或链接后回车:${C.reset} `, (a) => { rl.close(); r(a.trim()); }),
+    );
+  }
+  if (!link) { bad('没有输入链接'); process.exit(2); }
+
+  const baseDir = outArg ? path.resolve(outArg) : path.join(__dirname, 'out');
+  const tmpRoot = path.join(os.tmpdir(), 'douyin-live');
+  fs.mkdirSync(tmpRoot, { recursive: true });
+
+  step(1, '解析短链');
+  const ID = await resolveAwemeId(link);
+  if (!ID) {
+    bad('短链解析失败，请确认链接完整（含 v.douyin.com）');
+    process.exit(1);
+  }
+  ok(`作品 ID: ${ID}`);
+
+  const outDir = path.join(baseDir, ID);
+  const rawDir = path.join(outDir, 'raw');
+  const finalDir = path.join(outDir, 'final');
+  fs.mkdirSync(rawDir, { recursive: true });
+  fs.mkdirSync(finalDir, { recursive: true });
+
+  const browser = await chromium.launch({ headless: true, channel: 'chromium' }).catch(() =>
+    chromium.launch({ headless: true }),
+  );
+  const ctx = await browser.newContext({
+    userAgent: UA,
+    viewport: { width: 1440, height: 900 },
+    locale: 'zh-CN',
+  });
+  const page = await ctx.newPage();
+
+  step(2, '加载抖音 PC 站 note 页');
+  const url = `https://www.douyin.com/note/${ID}`;
+  // SSR 每次返回的图片规格不固定（有时只给 1440p，有时给 2K+），
+  // 所以多加载几轮，把候选地址按 uri 合并，最后挑最大分辨率。
+  const merged = new Map();
+  let html = '';
+  const ROUNDS = 3;
+  for (let round = 1; round <= ROUNDS; round++) {
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch((e) => warn('goto: ' + e.message));
+    await page.waitForTimeout(round === 1 ? 9000 : 6000);
+    html = await page.content();
+    if (!/clipType/.test(html) && round < ROUNDS) {
+      warn(`第 ${round} 轮未取到实况数据，重试…`);
+      continue;
+    }
+    const roundItems = extractItems(html).filter((r) => r.image_urls && r.image_urls.length);
+    for (const it of roundItems) {
+      const key = it.uri || it.image_urls[0].replace(/\?.*$/, '');
+      const prev = merged.get(key);
+      if (!prev) {
+        merged.set(key, { ...it, image_urls: [...it.image_urls], video_urls: [...it.video_urls], play_api: [...it.play_api] });
+      } else {
+        prev.image_urls = [...new Set([...prev.image_urls, ...it.image_urls])];
+        prev.video_urls = [...new Set([...prev.video_urls, ...it.video_urls])];
+        prev.play_api = [...new Set([...prev.play_api, ...it.play_api])];
+      }
+    }
+    // 已经拿到原图规格就可以提前收工
+    const best = [...merged.values()].reduce((mx, r) => {
+      const hasOrig = r.image_urls.some((u) => specSize(u).orig);
+      const s = Math.max(...r.image_urls.map((u) => specSize(u).w), 0);
+      return Math.max(mx, hasOrig ? 1e6 : s);
+    }, 0);
+    ok(`第 ${round} 轮：${roundItems.length} 项，${best >= 1e6 ? '已含原图地址' : '最大宽度 ' + best + 'px'}`);
+    if (best >= 1e6) break;
+  }
+  fs.writeFileSync(path.join(outDir, 'page.html'), html);
+  const items = [...merged.values()];
+
+  step(3, '从页面提取图片项');
+  const real = items;
+  if (!real.length) {
+    bad('没有提取到图片项 —— 可能是普通视频作品，或页面被风控拦截');
+    await page.screenshot({ path: path.join(outDir, 'shot.png') }).catch(() => {});
+    warn(`已保存页面与截图：${outDir}`);
+    await browser.close();
+    process.exit(1);
+  }
+  const liveCount = real.filter((r) => r.video_urls.length || r.play_api.length).length;
+  ok(`共 ${real.length} 张图，其中 ${liveCount} 张带实况视频`);
+  fs.writeFileSync(path.join(outDir, 'items.json'), JSON.stringify(items, null, 1));
+
+  step(4, '在浏览器会话内下载静图 + 实况视频');
+  const manifest = [];
+  for (let i = 0; i < real.length; i++) {
+    const r = real[i];
+    const base = String(i + 1).padStart(2, '0');
+
+    // 候选按「原图优先 → 分辨率降序 → jpeg 优先」排，逐个尝试直到成功
+    const imgCands = [...r.image_urls].sort((a, b) => specRank(b) - specRank(a));
+    const topRank = imgCands.length ? specRank(imgCands[0]) : 0;
+    let best = null;
+    for (const u of imgCands) {
+      const buf = await fetchBuf(ctx, u, 2000);
+      if (!buf) continue;
+      const rk = specRank(u);
+      if (!best || rk > best.rank || (rk === best.rank && buf.length > best.buf.length)) {
+        best = { buf, url: u, rank: rk, s: specSize(u) };
+      }
+      // 最优候选已经成功就停
+      if (best.rank >= topRank) break;
+    }
+    if (best) {
+      const ext = best.buf[0] === 0xff && best.buf[1] === 0xd8 ? 'jpg' : 'webp';
+      fs.writeFileSync(path.join(rawDir, `${base}.${ext}`), best.buf);
+      ok(`${base}.${ext} ${kb(best.buf.length)} (${best.s.orig ? '原图' : best.s.w + 'px'})`);
+    } else {
+      bad(`${base} 静图下载失败`);
+    }
+
+    const vCands = [...r.video_urls, ...r.play_api];
+    let vbuf = null;
+    for (const u of vCands) {
+      const buf = await fetchBuf(ctx, u, 5000);
+      if (buf && (!vbuf || buf.length > vbuf.length)) vbuf = buf;
+    }
+    if (vbuf) {
+      fs.writeFileSync(path.join(rawDir, `${base}.mp4`), vbuf);
+      ok(`${base}.mp4 ${kb(vbuf.length)} ${r.width}x${r.height} ${r.duration}ms`);
+      manifest.push({ index: i + 1, base, w: r.width, h: r.height, duration: r.duration });
+    } else {
+      warn(`${base} 没有实况视频（该图是普通静图）`);
+    }
+  }
+  fs.writeFileSync(path.join(rawDir, 'manifest.json'), JSON.stringify(manifest, null, 1));
+
+  step(5, 'WebP 转 JPG');
+  try { await webpToJpg(page, rawDir); } catch (e) { warn('转换出错：' + e.message); }
+  await browser.close();
+
+  step(6, '合成 Motion Photo');
+  const ff = findFfmpeg();
+  if (!ff) {
+    bad('找不到 ffmpeg：请把 ffmpeg.exe 放到本目录，或设置环境变量 FFMPEG');
+    process.exit(1);
+  }
+  ok(`ffmpeg: ${ff}`);
+
+  let fail = 0;
+  for (const m of manifest) {
+    const img = path.join(rawDir, `${m.base}.jpg`);
+    const vid = path.join(rawDir, `${m.base}.mp4`);
+    if (!fs.existsSync(img) || !fs.existsSync(vid)) { bad(`${m.base} 素材缺失`); fail++; continue; }
+
+    const fsmp4 = path.join(rawDir, `${m.base}._fs.mp4`);
+    const r = spawnSync(
+      ff,
+      ['-y', '-v', 'error', '-i', vid, '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy',
+        '-movflags', '+faststart', fsmp4],
+      { encoding: 'utf8' },
+    );
+    if (r.status !== 0 || !fs.existsSync(fsmp4)) {
+      bad(`${m.base} ffmpeg 重封装失败: ${(r.stderr || '').split(/\r?\n/).slice(0, 2).join(' / ')}`);
+      fail++;
+      continue;
+    }
+    try {
+      const out = path.join(finalDir, `MVIMG_${m.base}.jpg`);
+      const info = buildMotionPhoto(img, fsmp4, out);
+      ok(`MVIMG_${m.base}.jpg  ${kb(info.total)}  (图 ${kb(info.imagePart)} + 视频 ${kb(info.videoLen)})`);
+    } catch (e) {
+      bad(`${m.base} 合成失败: ${e.message}`);
+      fail++;
+    }
+  }
+
+  log(`\n${C.green}${C.bold}== 完成${C.reset}`);
+  const outs = fs.readdirSync(finalDir).filter((f) => f.endsWith('.jpg'));
+  outs.forEach((f) => log('  ' + path.join(finalDir, f)));
+  log(`\n输出目录: ${finalDir}`);
+  if (fail) warn(`有 ${fail} 项失败，见上方日志`);
+
+  // Windows 下自动打开文件夹
+  if (process.platform === 'win32' && outs.length && process.env.DY_NO_OPEN !== '1') {
+    spawnSync('explorer', [finalDir], { detached: true, stdio: 'ignore' });
+  }
+  process.exit(fail ? 1 : 0);
+}
+
+main().catch((e) => {
+  bad('未捕获错误: ' + (e && e.stack ? e.stack : e));
+  process.exit(1);
+});

@@ -1,0 +1,41 @@
+# 依赖
+node_modules/
+package-lock.json
+package.json
+
+# 打包产物
+douyin_live.exe
+sea-prep.blob
+*.exe
+*.blob
+
+# 抓取结果与缓存
+out/
+downloads/
+*.jpg
+*.jpeg
+*.webp
+*.mp4
+*.mov
+*.MOV
+*.JPG
+*.zip
+*.log
+*.html
+*.png
+items.json
+manifest.json
+page.html
+shot.png
+
+# 系统
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+
+# 临时
+tmp/
+*.tmp
+*.bak

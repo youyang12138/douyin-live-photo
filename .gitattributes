@@ -1,0 +1,20 @@
+# 默认按文本处理，提交时统一 LF
+* text=auto eol=lf
+
+# Windows 批处理必须是 CRLF，否则双击可能出错
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# shell 脚本必须是 LF
+*.sh text eol=lf
+
+# 二进制
+*.exe binary
+*.jpg binary
+*.jpeg binary
+*.png binary
+*.webp binary
+*.mp4 binary
+*.mov binary
+*.zip binary
+*.blob binary
