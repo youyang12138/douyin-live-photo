@@ -488,6 +488,30 @@ async function main() {
 
   step(2, '加载抖音 PC 站 note 页');
   const url = `https://www.douyin.com/note/${ID}`;
+
+  /* 关键：图片 CDN 会按风控规则拒绝「非页面发起」的请求（ctx.request / curl 都是 403），
+   * 但页面自己发的 <img> 请求能成功。所以这里挂监听器，把页面加载到的图片字节直接存下来，
+   * 下载阶段优先用这份缓存，拿不到再回退到 ctx.request。 */
+  const captured = new Map(); // uri -> { buf, url }
+  page.on('response', async (resp) => {
+    try {
+      const u = resp.url();
+      if (resp.status() !== 200) return;
+      if (!/douyinpic|tos-cn/.test(u)) return;
+      const m = u.match(/(tos-cn-i-[a-z0-9-]+\/[A-Za-z0-9]+)~([^?&"\s]*)/);
+      if (!m) return;
+      const buf = await resp.body();
+      if (buf.length < 2000) return;
+      const uri = m[1];
+      const prev = captured.get(uri);
+      // 同一 uri 保留规格最好的（原图优先，其次字节数大）
+      const rank = specRank(u);
+      if (!prev || rank > prev.rank || (rank === prev.rank && buf.length > prev.buf.length)) {
+        captured.set(uri, { buf, url: u, rank });
+      }
+    } catch (e) {}
+  });
+
   // SSR 每次返回的图片规格不固定（有时只给 1440p，有时给 2K+），
   // 所以多加载几轮，把候选地址按 uri 合并，最后挑最大分辨率。
   const merged = new Map();
@@ -522,6 +546,35 @@ async function main() {
     ok(`第 ${round} 轮：${roundItems.length} 项，${best >= 1e6 ? '已含原图地址' : '最大宽度 ' + best + 'px'}`);
     if (best >= 1e6) break;
   }
+
+  // 关键一步：主动让页面去加载目标图的候选地址。
+  // 页面发起的 <img> 请求能通过 CDN 风控（ctx.request / curl 会被 403），
+  // 所以用 new Image() 逐个触发，字节由上面的 response 监听器收走。
+  // 用 no-referrer + 不加 crossOrigin，保持与页面真实请求一致。
+  // 按规格从优到劣排，让原图先被页面加载（缓存里留最好的那份）
+  const allCands = [...merged.values()]
+    .flatMap((r) => r.image_urls)
+    .sort((a, b) => specRank(b) - specRank(a));
+  if (allCands.length) {
+    try {
+      await page.evaluate(async (urls) => {
+        const load = (url) => new Promise((res) => {
+          const img = new Image();
+          img.referrerPolicy = 'no-referrer';
+          img.onload = () => res(true);
+          img.onerror = () => res(false);
+          img.src = url;
+        });
+        // 分批并发，避免一次性打太多
+        for (let i = 0; i < urls.length; i += 4) {
+          await Promise.all(urls.slice(i, i + 4).map(load));
+        }
+      }, allCands);
+      await page.waitForTimeout(2500);
+    } catch (e) { warn('触发页面加载图片出错：' + e.message); }
+  }
+  if (captured.size) ok(`页面已加载图片 ${captured.size} 张（可直接复用，不受风控影响）`);
+
   fs.writeFileSync(path.join(outDir, 'page.html'), html);
   const items = [...merged.values()];
 
@@ -549,7 +602,16 @@ async function main() {
     const imgCands = [...r.image_urls].sort((a, b) => specRank(b) - specRank(a));
     const topRank = imgCands.length ? specRank(imgCands[0]) : 0;
     let best = null;
+
+    // 优先用页面自己加载到的字节（不受 CDN 风控影响）
+    const cap = r.uri ? captured.get(r.uri) : null;
+    if (cap) {
+      best = { buf: cap.buf, url: cap.url, rank: cap.rank, s: specSize(cap.url) };
+    }
+
     for (const u of imgCands) {
+      // 已经有更好的（页面缓存的原图）就不用再试了
+      if (best && best.rank >= topRank) break;
       const buf = await fetchBuf(ctx, u, 2000);
       if (!buf) continue;
       const rk = specRank(u);
@@ -562,7 +624,7 @@ async function main() {
     if (best) {
       const ext = best.buf[0] === 0xff && best.buf[1] === 0xd8 ? 'jpg' : 'webp';
       fs.writeFileSync(path.join(rawDir, `${base}.${ext}`), best.buf);
-      ok(`${base}.${ext} ${kb(best.buf.length)} (${best.s.orig ? '原图' : best.s.w + 'px'})`);
+      ok(`${base}.${ext} ${kb(best.buf.length)} (${best.s.orig ? '原图' : best.s.w + 'px'}${cap ? '，取自页面缓存' : ''})`);
     } else {
       bad(`${base} 静图下载失败（${imgCands.length} 个候选地址均被拒绝）`);
       imgFail++;
