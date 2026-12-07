@@ -18,6 +18,45 @@ const https = require('https');
 const readline = require('readline');
 const { spawnSync } = require('child_process');
 
+/* 程序自身所在目录。打包成 SEA 单文件 exe 后 __dirname 可能不可用，
+ * 所以依次尝试 __dirname → exe 所在目录 → cwd。 */
+function selfDir() {
+  const cands = [];
+  try { if (typeof __dirname === 'string') cands.push(__dirname); } catch (e) {}
+  try { cands.push(path.dirname(process.execPath)); } catch (e) {}
+  cands.push(process.cwd());
+  for (const d of cands) {
+    try { if (d && fs.existsSync(d) && fs.statSync(d).isDirectory()) return d; } catch (e) {}
+  }
+  return process.cwd();
+}
+const SELF = selfDir();
+
+/* 「绿色版」支持：如果程序旁边自带 ms-playwright/（Chromium）和 ffmpeg/，
+ * 自动指过去，这样解压即用，不需要 npm i / npx playwright install。
+ * 用户已显式设置的环境变量优先，不覆盖。 */
+function setupBundledRuntime() {
+  if (!process.env.PLAYWRIGHT_BROWSERS_PATH) {
+    for (const d of [SELF, path.dirname(SELF)]) {
+      const p = path.join(d, 'ms-playwright');
+      try {
+        if (fs.existsSync(p) && fs.statSync(p).isDirectory()) {
+          process.env.PLAYWRIGHT_BROWSERS_PATH = p;
+          break;
+        }
+      } catch (e) {}
+    }
+  }
+  if (!process.env.PLAYWRIGHT_DIR) {
+    try {
+      if (fs.existsSync(path.join(SELF, 'node_modules', 'playwright'))) {
+        process.env.PLAYWRIGHT_DIR = SELF;
+      }
+    } catch (e) {}
+  }
+}
+setupBundledRuntime();
+
 /* Playwright 可能装在上级目录的 node_modules（工作区根），
  * 逐级向上找，找不到再报错，避免必须固定目录结构。
  * 用 createRequire 而不是裸 require：打包成单文件 .exe（Node SEA）后
@@ -70,10 +109,19 @@ function findFfmpeg() {
   const cands = [];
   if (process.env.FFMPEG) cands.push(process.env.FFMPEG);
   cands.push(
-    path.join(__dirname, 'ffmpeg.exe'),
-    path.join(__dirname, 'bin', 'ffmpeg.exe'),
-    path.join(__dirname, 'tools', 'ffmpeg.exe'),
+    // 绿色版自带位置优先
+    path.join(SELF, 'ffmpeg', 'ffmpeg.exe'),
+    path.join(SELF, 'ffmpeg.exe'),
+    path.join(SELF, 'bin', 'ffmpeg.exe'),
+    path.join(SELF, 'tools', 'ffmpeg.exe'),
+    // 非 Windows
+    path.join(SELF, 'ffmpeg', 'ffmpeg'),
+    path.join(SELF, 'ffmpeg'),
+    // 常见安装位置兜底
     'C:/ffmpeg/bin/ffmpeg.exe',
+    '/usr/bin/ffmpeg',
+    '/usr/local/bin/ffmpeg',
+    '/opt/homebrew/bin/ffmpeg',
   );
   for (const p of cands) {
     try { if (fs.existsSync(p)) return p; } catch (e) {}
@@ -410,7 +458,7 @@ async function main() {
   }
   if (!link) { bad('没有输入链接'); process.exit(2); }
 
-  const baseDir = outArg ? path.resolve(outArg) : path.join(__dirname, 'out');
+  const baseDir = outArg ? path.resolve(outArg) : path.join(SELF, 'out');
   const tmpRoot = path.join(os.tmpdir(), 'douyin-live');
   fs.mkdirSync(tmpRoot, { recursive: true });
 
@@ -492,6 +540,7 @@ async function main() {
 
   step(4, '在浏览器会话内下载静图 + 实况视频');
   const manifest = [];
+  let imgFail = 0;
   for (let i = 0; i < real.length; i++) {
     const r = real[i];
     const base = String(i + 1).padStart(2, '0');
@@ -515,7 +564,8 @@ async function main() {
       fs.writeFileSync(path.join(rawDir, `${base}.${ext}`), best.buf);
       ok(`${base}.${ext} ${kb(best.buf.length)} (${best.s.orig ? '原图' : best.s.w + 'px'})`);
     } else {
-      bad(`${base} 静图下载失败`);
+      bad(`${base} 静图下载失败（${imgCands.length} 个候选地址均被拒绝）`);
+      imgFail++;
     }
 
     const vCands = [...r.video_urls, ...r.play_api];
@@ -534,6 +584,18 @@ async function main() {
   }
   fs.writeFileSync(path.join(rawDir, 'manifest.json'), JSON.stringify(manifest, null, 1));
 
+  // 静图一张都没下来：多半是抖音图片 CDN 对本机 IP 的临时风控，
+  // 这时继续走合成只会得到含糊的「素材缺失」，直接说清楚原因并退出。
+  if (imgFail && imgFail === real.length) {
+    bad('所有静图都被抖音拒绝（403），无法合成');
+    log('');
+    log(`  ${C.yellow}原因${C.reset}：图片签名绑定了浏览器会话，抖音对频繁请求的 IP 会临时风控。`);
+    log(`  ${C.yellow}处理${C.reset}：等几分钟重跑一次通常即可；仍不行就换网络（比如开手机热点）再试。`);
+    log(`  ${C.dim}已保存页面与截图：${outDir}${C.reset}`);
+    await browser.close();
+    process.exit(1);
+  }
+
   step(5, 'WebP 转 JPG');
   try { await webpToJpg(page, rawDir); } catch (e) { warn('转换出错：' + e.message); }
   await browser.close();
@@ -541,7 +603,7 @@ async function main() {
   step(6, '合成 Motion Photo');
   const ff = findFfmpeg();
   if (!ff) {
-    bad('找不到 ffmpeg：请把 ffmpeg.exe 放到本目录，或设置环境变量 FFMPEG');
+    bad('找不到 ffmpeg：请把 ffmpeg.exe 放到本目录或 ffmpeg/ 子目录，或设置环境变量 FFMPEG');
     process.exit(1);
   }
   ok(`ffmpeg: ${ff}`);
