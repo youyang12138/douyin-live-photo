@@ -1,15 +1,15 @@
 @echo off
 chcp 65001 >nul
-title 抖音实况提取 - 拖入链接
-cd /d "%~dp0.."
-echo 把抖音分享文案或链接拖到本窗口里，然后回车：
+title 抖音实况提取
+cd /d "%~dp0"
+
 echo.
-set /p LINK=
-if "%LINK%"=="" (
-  echo 没输入内容。
-  pause
-  exit /b 1
-)
-"%~dp0..\douyin_live.exe" "%LINK%"
+echo   先在抖音里点「分享 → 复制链接」，然后按任意键继续。
+echo   （程序会自己读剪贴板，不用粘贴）
+echo.
+pause >nul
+
+"%~dp0douyin_live.exe"
+
 echo.
 pause

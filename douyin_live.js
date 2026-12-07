@@ -555,25 +555,40 @@ async function main() {
   const allCands = [...merged.values()]
     .flatMap((r) => r.image_urls)
     .sort((a, b) => specRank(b) - specRank(a));
+  const wantUris = [...merged.values()].map((r) => r.uri).filter(Boolean);
   if (allCands.length) {
-    try {
-      await page.evaluate(async (urls) => {
-        const load = (url) => new Promise((res) => {
-          const img = new Image();
-          img.referrerPolicy = 'no-referrer';
-          img.onload = () => res(true);
-          img.onerror = () => res(false);
-          img.src = url;
-        });
-        // 分批并发，避免一次性打太多
-        for (let i = 0; i < urls.length; i += 4) {
-          await Promise.all(urls.slice(i, i + 4).map(load));
-        }
-      }, allCands);
-      await page.waitForTimeout(2500);
-    } catch (e) { warn('触发页面加载图片出错：' + e.message); }
+    // 页面发起的 <img> 请求能通过 CDN 风控，但有时一次触发不全，
+    // 所以重试几轮直到目标图都进缓存（每轮重新 goto 让签名保持新鲜）。
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const missing = wantUris.filter((u) => !captured.has(u));
+      if (!missing.length) break;
+      if (attempt > 1) {
+        warn(`还有 ${missing.length} 张图未加载到，重新加载页面再试（第 ${attempt} 轮）`);
+        await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+        await page.waitForTimeout(5000);
+      }
+      try {
+        await page.evaluate(async (urls) => {
+          const load = (url) => new Promise((res) => {
+            const img = new Image();
+            img.referrerPolicy = 'no-referrer';
+            img.onload = () => res(true);
+            img.onerror = () => res(false);
+            img.src = url;
+          });
+          // 分批并发，避免一次性打太多
+          for (let i = 0; i < urls.length; i += 4) {
+            await Promise.all(urls.slice(i, i + 4).map(load));
+          }
+        }, allCands);
+        await page.waitForTimeout(2500);
+      } catch (e) { warn('触发页面加载图片出错：' + e.message); }
+    }
   }
   if (captured.size) ok(`页面已加载图片 ${captured.size} 张（可直接复用，不受风控影响）`);
+  console.log('  [dbg] captured:', JSON.stringify([...captured.entries()].map(([k,v])=>({k, len:v.buf.length, spec:(v.url.match(/~([^?]+)\?/)||['','?'])[1]}))));
+  console.log('  [dbg] item uris:', JSON.stringify([...merged.values()].map((x)=>x.uri)));
+  console.log('  [dbg] cands:', JSON.stringify([...merged.values()].flatMap((x)=>x.image_urls.map((u)=>(u.match(/~([^?]+)\?/)||['','?'])[1]))));
 
   fs.writeFileSync(path.join(outDir, 'page.html'), html);
   const items = [...merged.values()];
