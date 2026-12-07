@@ -1,24 +1,31 @@
 @echo off
+setlocal
+cd /d "%~dp0.."
 chcp 65001 >nul
-title 抖音实况提取
-cd /d "%~dp0"
+title douyin-live-photo
+
+REM Keep this file ASCII-only. With chcp 65001, cmd.exe mis-seeks inside a .bat
+REM that contains multi-byte UTF-8 characters, so REM comments end up being
+REM executed as commands and the parser drifts into the middle of a line.
 
 where node >nul 2>nul
 if errorlevel 1 (
-  echo [错误] 没有找到 Node.js，请先安装：https://nodejs.org/
+  echo [ERROR] Node.js not found. Install it from https://nodejs.org/
   pause
   exit /b 1
 )
 
-REM 不传参数：程序自己读剪贴板；没有链接会提示粘贴。
-REM 不用 %* —— 拖整段分享文案进来会被按空格拆成几十个参数，cmd 逐个当命令执行。
-node "%~dp0douyin_live.js"
+REM No arguments are passed: the program reads the clipboard itself and falls
+REM back to an interactive prompt. Using %* would split a pasted share text
+REM into dozens of arguments and cmd would run each one as a command.
+node "%~dp0..\douyin_live.js"
 set "CODE=%ERRORLEVEL%"
+
 echo.
 if "%CODE%"=="0" (
-  echo 完成。成品在 out\作品ID\final\ 目录里。
+  echo [OK] Result: out\ID\final\MVIMG_xx.jpg
 ) else (
-  echo 运行结束，退出码 %CODE%，请看上方日志。
+  echo [FAILED] exit code %CODE% - see the log above.
 )
 echo.
 pause
