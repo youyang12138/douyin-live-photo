@@ -201,10 +201,13 @@ function specSize(u) {
   const m = u.match(/tplv-[^:?&]*:(\d+):(\d+)/);
   return m ? { w: +m[1], h: +m[2], orig: false } : { w: 0, h: 0, orig: true };
 }
-/* 排序权重：原图 > 分辨率大者 > jpeg 优先（免二次转码）；带水印的排最后 */
+/* 排序权重：原图 > 分辨率大者 > jpeg 优先（免二次转码）；带水印的排最后。
+ * 注意原图权重必须远大于「任何规格图的 w*10000」，否则 1440px 这种
+ * 规格图（1.44e7）会压过原图（原权重 1e7）—— 早期版本就栽在这，
+ * 导致一直拿到 1440px 而不是原图。 */
 function specRank(u) {
   const s = specSize(u);
-  let r = s.orig ? 1e7 : s.w * 10000;
+  let r = s.orig ? 1e12 : s.w * 10000;
   if (u.includes('.jpeg')) r += 1;
   if (/dy-water-v10/.test(u)) r -= 5e8;
   return r;
@@ -226,14 +229,43 @@ async function fetchBuf(ctx, url, minLen, tries = 3) {
   }
   return null;
 }
+/* 还原 flight 片段里的转义，并把 HTML 实体还原。
+ * 顺序很重要：先还原 \u0026 → 解码 %XX → 最后把 &quot; 变成引号。
+ * 变成引号后 URL 正则会在那里截断，正好切掉被污染的尾巴。 */
 function normalize(html) {
   // 注意：整串 decodeURIComponent 会在遇到非法 % 序列时抛 URIError，
   // 所以只对「连续的 %XX 片段」逐段解码，出错就保留原样（等同 Python 的 unquote）。
   const unescaped = html.replace(/\\u0026/g, '&').replace(/\\"/g, '"').replace(/\\\//g, '/');
-  return unescaped.replace(/(?:%[0-9A-Fa-f]{2})+/g, (m) => {
+  const decoded = unescaped.replace(/(?:%[0-9A-Fa-f]{2})+/g, (m) => {
     try { return decodeURIComponent(m); } catch (e) { return m; }
   });
+  return decoded
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#x26;/g, '&')
+    .replace(/&#38;/g, '&');
 }
+
+/* 丢掉被污染出来的垃圾 query 参数（参数名必须只含合法字符）。
+ * 早期版本没有这一步，抽出来的地址尾巴上常带着 &quot;); 之类的垃圾，
+ * 签名因此失效，所有图片请求 403 —— 曾被误判成「CDN 风控」。 */
+function cleanUrl(u) {
+  try {
+    const q = u.indexOf('?');
+    if (q < 0) return u;
+    const base = u.slice(0, q);
+    const keep = u.slice(q + 1).split('&').filter((kv) => {
+      if (!kv) return false;
+      const eq = kv.indexOf('=');
+      const key = eq >= 0 ? kv.slice(0, eq) : kv;
+      return /^[A-Za-z0-9_.-]+$/.test(key);
+    });
+    return keep.length ? base + '?' + keep.join('&') : base;
+  } catch (e) {
+    return null;
+  }
+}
+const cleanAll = (arr) => [...new Set(arr.map(cleanUrl).filter(Boolean))];
 
 const IMG_URI_RE = /(tos-cn-i-[a-z0-9-]+\/[A-Za-z0-9]+)~(tplv-dy-aweme-images[^?&"\s]*)/g;
 const URL_RE = /https:\/\/[^"\\\s]+/g;
@@ -277,13 +309,13 @@ function extractItems(html) {
     //   ~tplv-dy-aweme-images*      规格图，无水印
     //   ~noop.jpeg                  原图（biz_tag=pcweb_cover），无水印 —— 画质最好
     //   ~tplv-dy-water-v10:...      带水印，仅作兜底
-    const allUrls = (blk.match(URL_RE) || []).filter((u) => uri === null || u.includes(uri));
+    const allUrls = cleanAll((blk.match(URL_RE) || []).filter((u) => uri === null || u.includes(uri)));
     const pick = (re) => [...new Set(allUrls.filter((u) => re.test(u)))];
     const blockUrls = [...pick(/dy-aweme-images/), ...pick(/~noop\./), ...pick(/dy-water-v10/)];
-    const globalUrls = uri ? globalByUri.get(uri) || [] : [];
+    const globalUrls = uri ? cleanAll(globalByUri.get(uri) || []) : [];
     const image_urls = [...new Set([...blockUrls, ...globalUrls])];
-    const video_urls = [...new Set((blk.match(URL_RE) || []).filter((u) => u.includes('douyinvod')))];
-    const play_api = [...new Set((blk.match(URL_RE) || []).filter((u) => u.includes('/aweme/v1/play/')))];
+    const video_urls = cleanAll((blk.match(URL_RE) || []).filter((u) => u.includes('douyinvod')));
+    const play_api = cleanAll((blk.match(URL_RE) || []).filter((u) => u.includes('/aweme/v1/play/')));
 
     results.push({
       uri,
@@ -489,9 +521,10 @@ async function main() {
   step(2, '加载抖音 PC 站 note 页');
   const url = `https://www.douyin.com/note/${ID}`;
 
-  /* 关键：图片 CDN 会按风控规则拒绝「非页面发起」的请求（ctx.request / curl 都是 403），
-   * 但页面自己发的 <img> 请求能成功。所以这里挂监听器，把页面加载到的图片字节直接存下来，
-   * 下载阶段优先用这份缓存，拿不到再回退到 ctx.request。 */
+  /* 兜底：把页面自己加载到的图片字节存下来。
+   * 早期版本以为「图片 CDN 会拒绝非页面发起的请求」，其实那是 URL 被污染导致签名失效。
+   * 修好 cleanUrl 后普通请求就能 200，这条监听器只是多一层保险：
+   * 万一某个节点抽风，还能用页面已经拿到的字节。 */
   const captured = new Map(); // uri -> { buf, url }
   page.on('response', async (resp) => {
     try {
@@ -547,11 +580,9 @@ async function main() {
     if (best >= 1e6) break;
   }
 
-  // 关键一步：主动让页面去加载目标图的候选地址。
-  // 页面发起的 <img> 请求能通过 CDN 风控（ctx.request / curl 会被 403），
-  // 所以用 new Image() 逐个触发，字节由上面的 response 监听器收走。
-  // 用 no-referrer + 不加 crossOrigin，保持与页面真实请求一致。
-  // 按规格从优到劣排，让原图先被页面加载（缓存里留最好的那份）
+  // 可选的一层保险：主动让页面去加载目标图的候选地址，字节由 response 监听器收走。
+  // 现在 cleanUrl 修好后直接请求就能成功，这一步只是兜底，
+  // 所以只在「直接下载全失败」时才会被真正用上（captured 里有的会被优先采用）。
   const allCands = [...merged.values()]
     .flatMap((r) => r.image_urls)
     .sort((a, b) => specRank(b) - specRank(a));
@@ -585,10 +616,7 @@ async function main() {
       } catch (e) { warn('触发页面加载图片出错：' + e.message); }
     }
   }
-  if (captured.size) ok(`页面已加载图片 ${captured.size} 张（可直接复用，不受风控影响）`);
-  console.log('  [dbg] captured:', JSON.stringify([...captured.entries()].map(([k,v])=>({k, len:v.buf.length, spec:(v.url.match(/~([^?]+)\?/)||['','?'])[1]}))));
-  console.log('  [dbg] item uris:', JSON.stringify([...merged.values()].map((x)=>x.uri)));
-  console.log('  [dbg] cands:', JSON.stringify([...merged.values()].flatMap((x)=>x.image_urls.map((u)=>(u.match(/~([^?]+)\?/)||['','?'])[1]))));
+  if (captured.size) ok(`页面已加载图片 ${captured.size} 张（可直接复用）`);
 
   fs.writeFileSync(path.join(outDir, 'page.html'), html);
   const items = [...merged.values()];
@@ -618,7 +646,7 @@ async function main() {
     const topRank = imgCands.length ? specRank(imgCands[0]) : 0;
     let best = null;
 
-    // 优先用页面自己加载到的字节（不受 CDN 风控影响）
+    // 优先用页面自己加载到的字节（万一直接请求被拒时的兜底）
     const cap = r.uri ? captured.get(r.uri) : null;
     if (cap) {
       best = { buf: cap.buf, url: cap.url, rank: cap.rank, s: specSize(cap.url) };
@@ -661,12 +689,12 @@ async function main() {
   }
   fs.writeFileSync(path.join(rawDir, 'manifest.json'), JSON.stringify(manifest, null, 1));
 
-  // 静图一张都没下来：多半是抖音图片 CDN 对本机 IP 的临时风控，
+  // 静图一张都没下来：多半是抖音对本机 IP 的临时风控，
   // 这时继续走合成只会得到含糊的「素材缺失」，直接说清楚原因并退出。
   if (imgFail && imgFail === real.length) {
     bad('所有静图都被抖音拒绝（403），无法合成');
     log('');
-    log(`  ${C.yellow}原因${C.reset}：图片签名绑定了浏览器会话，抖音对频繁请求的 IP 会临时风控。`);
+    log(`  ${C.yellow}原因${C.reset}：图片地址带短时效签名，页面存太久或网络环境异常时会失效。`);
     log(`  ${C.yellow}处理${C.reset}：等几分钟重跑一次通常即可；仍不行就换网络（比如开手机热点）再试。`);
     log(`  ${C.dim}已保存页面与截图：${outDir}${C.reset}`);
     await browser.close();
