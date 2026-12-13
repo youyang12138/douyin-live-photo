@@ -271,20 +271,25 @@ const IMG_URI_RE = /(tos-cn-i-[a-z0-9-]+\/[A-Za-z0-9]+)~(tplv-dy-aweme-images[^?
 const URL_RE = /https:\/\/[^"\\\s]+/g;
 
 /* 提取作者信息。
- * nickname 会重名（抖音允许），uid 才是账号唯一标识；
- * 拿到 uid 还能直接拼出作者主页：https://www.douyin.com/user/<uid>
- * secUid 也是唯一的，但 55~76 字符太长，不适合放进文件名。 */
+ * nickname 会重名（抖音允许），uid 才是账号唯一标识（11~16 位，适合放进文件名）。
+ * secUid 同样唯一但 55~76 字符太长，只用来跳转 —— 而且**必须用它跳转**：
+ * 实测 H5 分享页只认 secUid，用 uid 打开是空白页 +「网络出错了」。 */
 function extractAuthor(html) {
   const i = html.indexOf('"authorInfo"');
   if (i < 0) return null;
-  const blk = html.slice(i, i + 600);
+  const blk = html.slice(i, i + 900);
   const nickname = (blk.match(/"nickname"\s*:\s*"([^"]*)"/) || [])[1] || '';
   const uid = (blk.match(/"uid"\s*:\s*"?(\d+)"?/) || [])[1] || '';
+  const secUid = (blk.match(/"secUid"\s*:\s*"([^"]*)"/) || [])[1] || '';
   if (!nickname && !uid) return null;
   return {
     nickname,
     uid,
-    url: uid ? `https://www.douyin.com/user/${uid}` : '',
+    secUid,
+    // 优先给手机浏览器也能直接打开的 H5 分享页（未登录可看，带「打开抖音」按钮）
+    url: secUid
+      ? `https://www.iesdouyin.com/share/user/${secUid}`
+      : (uid ? `https://www.douyin.com/user/${uid}` : ''),
   };
 }
 
