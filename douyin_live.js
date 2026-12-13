@@ -270,6 +270,46 @@ const cleanAll = (arr) => [...new Set(arr.map(cleanUrl).filter(Boolean))];
 const IMG_URI_RE = /(tos-cn-i-[a-z0-9-]+\/[A-Za-z0-9]+)~(tplv-dy-aweme-images[^?&"\s]*)/g;
 const URL_RE = /https:\/\/[^"\\\s]+/g;
 
+/* 提取作者信息。
+ * nickname 会重名（抖音允许），uid 才是账号唯一标识；
+ * 拿到 uid 还能直接拼出作者主页：https://www.douyin.com/user/<uid>
+ * secUid 也是唯一的，但 55~76 字符太长，不适合放进文件名。 */
+function extractAuthor(html) {
+  const i = html.indexOf('"authorInfo"');
+  if (i < 0) return null;
+  const blk = html.slice(i, i + 600);
+  const nickname = (blk.match(/"nickname"\s*:\s*"([^"]*)"/) || [])[1] || '';
+  const uid = (blk.match(/"uid"\s*:\s*"?(\d+)"?/) || [])[1] || '';
+  if (!nickname && !uid) return null;
+  return {
+    nickname,
+    uid,
+    url: uid ? `https://www.douyin.com/user/${uid}` : '',
+  };
+}
+
+/* 把昵称变成安全的文件名片段：去掉 Windows 非法字符，限制长度。 */
+function safeName(s, maxLen = 20) {
+  const out = String(s || '')
+    .replace(/[\/\\:*?"<>|\u0000-\u001f]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^\.+|\.+$/g, '');
+  return out.length > maxLen ? out.slice(0, maxLen) : out;
+}
+
+/* 成品文件名：作者名_uid_序号.jpg —— 认得出是谁，也不会重名覆盖 */
+function buildFileName(author, base, prefix = 'MVIMG') {
+  const parts = [];
+  if (author) {
+    const nick = safeName(author.nickname);
+    if (nick) parts.push(nick);
+    if (author.uid) parts.push(author.uid);
+  }
+  parts.push(base);
+  return `${prefix}_${parts.join('_')}.jpg`;
+}
+
 function extractItems(html) {
   html = normalize(html);
 
@@ -632,7 +672,16 @@ async function main() {
   }
   const liveCount = real.filter((r) => r.video_urls.length || r.play_api.length).length;
   ok(`共 ${real.length} 张图，其中 ${liveCount} 张带实况视频`);
-  fs.writeFileSync(path.join(outDir, 'items.json'), JSON.stringify(items, null, 1));
+
+  // 作者信息：nickname 会重名，uid 才是账号唯一标识
+  const author = extractAuthor(normalize(html));
+  if (author && author.nickname) {
+    ok(`作者: ${author.nickname}${author.uid ? '  (uid ' + author.uid + ')' : ''}`);
+    if (author.url) log(`  ${C.dim}主页: ${author.url}${C.reset}`);
+  } else {
+    warn('没取到作者信息，文件名退回默认格式');
+  }
+  fs.writeFileSync(path.join(outDir, 'items.json'), JSON.stringify({ author, items }, null, 1));
 
   step(4, '在浏览器会话内下载静图 + 实况视频');
   const manifest = [];
@@ -732,9 +781,10 @@ async function main() {
       continue;
     }
     try {
-      const out = path.join(finalDir, `MVIMG_${m.base}.jpg`);
+      const fname = buildFileName(author, m.base);
+      const out = path.join(finalDir, fname);
       const info = buildMotionPhoto(img, fsmp4, out);
-      ok(`MVIMG_${m.base}.jpg  ${kb(info.total)}  (图 ${kb(info.imagePart)} + 视频 ${kb(info.videoLen)})`);
+      ok(`${fname}  ${kb(info.total)}  (图 ${kb(info.imagePart)} + 视频 ${kb(info.videoLen)})`);
     } catch (e) {
       bad(`${m.base} 合成失败: ${e.message}`);
       fail++;
@@ -746,6 +796,10 @@ async function main() {
   outs.forEach((f) => log('  ' + path.join(finalDir, f)));
   log(`\n输出目录: ${finalDir}`);
   if (fail) warn(`有 ${fail} 项失败，见上方日志`);
+  log(`\n${C.dim}内容版权归原作者所有，仅供个人欣赏，请勿商用或转发。${C.reset}`);
+  if (author && author.url) {
+    log(`${C.dim}原作者主页: ${author.url}${C.reset}`);
+  }
 
   // Windows 下自动打开文件夹
   if (process.platform === 'win32' && outs.length && process.env.DY_NO_OPEN !== '1') {
