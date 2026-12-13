@@ -802,6 +802,7 @@ async function main() {
   log(`\n输出目录: ${finalDir}`);
   if (fail) warn(`有 ${fail} 项失败，见上方日志`);
   log(`\n${C.dim}内容版权归原作者所有，仅供个人欣赏，请勿商用或转发。${C.reset}`);
+  log(`${C.dim}不建议在抖音原作者评论区回复或提及本工具。${C.reset}`);
   if (author && author.url) {
     log(`${C.dim}原作者主页: ${author.url}${C.reset}`);
   }
