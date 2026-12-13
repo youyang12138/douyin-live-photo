@@ -6,10 +6,13 @@
  *    node douyin_live.js                       # 交互式，粘贴链接回车
  *    node douyin_live.js "<抖音链接>"          # 直接跑
  *    node douyin_live.js "<抖音链接>" <输出目录>
+ *    node douyin_live.js --samsung "<抖音链接>"   # 三星 SEFT 布局
+ *    node douyin_live.js --no-video "<抖音链接>"  # 不另存独立 mp4
  *
  *  流程: 解析短链 → 浏览器加载 PC 站 note 页 → 从 SSR 提取图片项
  *        → 会话内下载无水印静图 + 实况视频 → WebP 转 JPG
  *        → ffmpeg 重封装 faststart → 合成 Motion Photo (MVIMG_xx.jpg)
+ *        → 另存一份可直接播放的 mp4 (VID_xx.mp4，默认开)
  * ==========================================================================*/
 const fs = require('fs');
 const os = require('os');
@@ -304,7 +307,7 @@ function safeName(s, maxLen = 20) {
 }
 
 /* 成品文件名：作者名_uid_序号.jpg —— 认得出是谁，也不会重名覆盖 */
-function buildFileName(author, base, prefix = 'MVIMG') {
+function buildFileName(author, base, prefix = 'MVIMG', ext = '.jpg') {
   const parts = [];
   if (author) {
     const nick = safeName(author.nickname);
@@ -312,7 +315,7 @@ function buildFileName(author, base, prefix = 'MVIMG') {
     if (author.uid) parts.push(author.uid);
   }
   parts.push(base);
-  return `${prefix}_${parts.join('_')}.jpg`;
+  return `${prefix}_${parts.join('_')}${ext}`;
 }
 
 function extractItems(html) {
@@ -408,8 +411,43 @@ async function webpToJpg(page, dir) {
   }
 }
 
-/* ------------------- 6. 合成 Motion Photo（纯 JS） ---------------------- */
+/* ------------------- 6. 合成 Motion Photo（纯 JS） ---------------------- *
+ * 与安卓版 MotionPhoto.java 逐项对齐，两种布局：
+ *
+ * 1) 通用布局（Google / 小米 / OPPO / vivo 等）：视频结束于文件末尾。
+ *    硬门槛都是实测 + 反编译相册得到的：
+ *    - 小米 MIUI 相册的 ExifUtil.isMotionPhoto() 只看 EXIF 子 IFD 的厂商标签
+ *      0x8897（BYTE，值必须为 1）。没有它，相册根本不去读 XMP，文件永远只是静态图。
+ *    - HyperOS / Google 相册看 XMP 的 V2 字段（GCamera:MotionPhoto + Container:Directory）。
+ *    - 旧版小米 / 第三方相册看 V1 字段（GCamera:MicroVideoOffset，从文件末尾回退）。
+ *    所以 EXIF、V1、V2 三样一起写。
+ *
+ * 2) 三星布局（Galaxy S / Note / Z / A 系列）：三星相册不认「视频结束于文件末尾」，
+ *    靠文件尾部的 SEFT 索引定位视频。三星自己拍的原片同时写 Google V2 XMP 和 SEFT 尾部，
+ *    这里照抄。结构来自对 Galaxy Tab S9（mpv3）与 Galaxy S20FE（mpv2）两张原片的逐字节逆向。
+ *
+ *    [JPEG 图像 … EOI]
+ *    [SEF 块 Image_UTC_Data]           拍摄时间戳（毫秒）
+ *    [SEF 块 Camera_Capture_Mode_Info]
+ *    [SEF 块 MotionPhoto_Data]         头 8+16 字节，后面直接跟 MP4
+ *    [SEF 块 MotionPhoto_Version]      数据就是 "mpv3"
+ *    [SEFH 索引][4 字节长度]["SEFT"]
+ *
+ *    SEF 块头（8 字节）：00 00 | type(u16 LE) | nameLen(u32 LE)，随后 name，再随后数据。
+ *    SEFH："SEFH" | version(u32 LE)=107 | count(u32 LE)，然后 count 条 12 字节记录
+ *    type(4) | offset(u32 LE) | length(u32 LE)，offset = SEFH 位置 − 块起始位置（往回数的距离），
+ *    length = 整块长度（含块头和 name）。最后是 u32 LE = 12 + count×12 和结束标记 "SEFT"。
+ * ------------------------------------------------------------------------ */
 const XMP_NS = Buffer.from('http://ns.adobe.com/xap/1.0/\x00', 'latin1');
+
+/** 小米相册识别动态照片的 EXIF 厂商标签。 */
+const TAG_XIAOMI_MOTION_PHOTO = 0x8897;
+
+const SEF_IMAGE_UTC_DATA = 0x0a01;
+const SEF_CAMERA_CAPTURE_MODE = 0x0c61;
+const SEF_MOTION_PHOTO_DATA = 0x0a30;
+const SEF_MOTION_PHOTO_VERSION = 0x0a31;
+const SEFH_VERSION = 107;
 
 function jpegSegments(buf) {
   const segs = [];
@@ -431,9 +469,116 @@ function jpegSegments(buf) {
   return segs;
 }
 
-function buildXmp(videoOffset, videoLength, imageLength, presentation = 0) {
-  const xmp = `<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>
-<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="MotionPhotoBuilder">
+function isXmpApp1(jpg, s) {
+  if (s[0] !== 0xe1) return false;
+  if (s[2] - s[1] < 4 + XMP_NS.length) return false;
+  return jpg.slice(s[1] + 4, s[1] + 4 + XMP_NS.length).equals(XMP_NS);
+}
+
+function isExifApp1(jpg, s) {
+  if (s[0] !== 0xe1) return false;
+  if (s[2] - s[1] < 10) return false;
+  return jpg[s[1] + 4] === 0x45 && jpg[s[1] + 5] === 0x78 && jpg[s[1] + 6] === 0x69
+    && jpg[s[1] + 7] === 0x66 && jpg[s[1] + 8] === 0 && jpg[s[1] + 9] === 0;
+}
+
+/** 从 SOF0/SOF1/SOF2 读出宽高，失败返回 {w:0,h:0}。 */
+function jpegSize(buf) {
+  for (const [m, s] of jpegSegments(buf)) {
+    if (m === 0xc0 || m === 0xc1 || m === 0xc2) {
+      const p = s + 5;
+      if (p + 3 >= buf.length) break;
+      return { w: (buf[p + 2] << 8) | buf[p + 3], h: (buf[p] << 8) | buf[p + 1] };
+    }
+  }
+  return { w: 0, h: 0 };
+}
+
+/** 读原图的 EXIF Orientation（1~8），读不到返回 1。
+ *  我们会丢掉原 EXIF 段重写一个最小 EXIF，方向必须带过去，否则图片会歪。 */
+function readExifOrientation(jpg) {
+  try {
+    for (const [m, s] of jpegSegments(jpg)) {
+      if (!isExifApp1(jpg, [m, s, 0])) continue;
+      const t = s + 10; // TIFF 头
+      const le = jpg[t] === 0x49 && jpg[t + 1] === 0x49;
+      const be = jpg[t] === 0x4d && jpg[t + 1] === 0x4d;
+      if (!le && !be) return 1;
+      const r16 = (o) => (le ? jpg.readUInt16LE(o) : jpg.readUInt16BE(o));
+      const r32 = (o) => (le ? jpg.readUInt32LE(o) : jpg.readUInt32BE(o));
+      if (r16(t + 2) !== 0x002a) return 1;
+      const ifd = t + r32(t + 4);
+      if (ifd + 2 > jpg.length) return 1;
+      const n = r16(ifd);
+      for (let i = 0; i < n; i++) {
+        const o = ifd + 2 + i * 12;
+        if (o + 12 > jpg.length) break;
+        if (r16(o) === 0x0112) {
+          const v = r16(o + 8);
+          return v >= 1 && v <= 8 ? v : 1;
+        }
+      }
+      return 1;
+    }
+  } catch (e) {}
+  return 1;
+}
+
+/* 构造一个最小 EXIF APP1 段（小端 TIFF）。
+ * IFD0: Orientation + ExifIFD 指针；ExifIFD: 0x8897=1 + ColorSpace + 宽高。 */
+function buildExifApp1(width, height, orientation = 1) {
+  const ifd0Off = 8;
+  const ifd0Count = 2;
+  const ifd0Size = 2 + ifd0Count * 12 + 4;
+  const exifOff = ifd0Off + ifd0Size;
+  const exifCount = 4;
+  const exifSize = 2 + exifCount * 12 + 4;
+  const tiffLen = exifOff + exifSize;
+
+  const t = Buffer.alloc(tiffLen);
+  let p = 2;
+  t[0] = 0x49; t[1] = 0x49; // "II" 小端
+  const u16 = (v) => { t.writeUInt16LE(v & 0xffff, p); p += 2; };
+  const u32 = (v) => { t.writeUInt32LE(v >>> 0, p); p += 4; };
+  const entry = (tag, type, count, value) => { u16(tag); u16(type); u32(count); u32(value); };
+
+  u16(0x002a);
+  u32(ifd0Off);
+
+  // IFD0
+  u16(ifd0Count);
+  entry(0x0112, 3, 1, orientation);        // Orientation
+  entry(0x8769, 4, 1, exifOff);            // ExifIFD 指针
+  u32(0);                                  // 无 IFD1
+
+  // ExifIFD（标签必须按升序）
+  u16(exifCount);
+  entry(TAG_XIAOMI_MOTION_PHOTO, 1, 1, 1); // 小米动态照片标记
+  entry(0xa001, 3, 1, 1);                  // ColorSpace = sRGB
+  entry(0xa002, 4, 1, Math.max(width, 0));  // PixelXDimension
+  entry(0xa003, 4, 1, Math.max(height, 0)); // PixelYDimension
+  u32(0);
+
+  const exifId = Buffer.from([0x45, 0x78, 0x69, 0x66, 0x00, 0x00]); // "Exif\0\0"
+  const payloadLen = exifId.length + t.length;
+  const seg = Buffer.alloc(payloadLen + 4);
+  seg[0] = 0xff; seg[1] = 0xe1;
+  seg.writeUInt16BE(payloadLen + 2, 2);
+  exifId.copy(seg, 4);
+  t.copy(seg, 4 + exifId.length);
+  return seg;
+}
+
+/**
+ * @param {number} videoLengthFromEof 视频条目长度：从文件末尾往回数的距离（= 文件总长 − 视频起始位置）
+ * @param {number} primaryLength      主图 Item:Length，三星写 0
+ * @param {number} primaryPadding     主图 Item:Padding，图像结束到视频起始之间的字节数
+ */
+function buildXmp(videoLengthFromEof, primaryLength, primaryPadding) {
+  // 注意：首字节必须是 <x:xmpmeta。vivo 的 SpecialFormatDetector 取 parser.next() 的
+  // 第一个 token 判断是否为 x:xmpmeta 起始标签，若前面有 <?xpacket ...?> 之类的
+  // 处理指令会直接判定「不是动态照片」，XMP 再规范也不读。真机原片同样不带 xpacket。
+  const xmp = `<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="MotionPhotoBuilder">
  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
   <rdf:Description rdf:about=""
     xmlns:GCamera="http://ns.google.com/photos/1.0/camera/"
@@ -441,30 +586,32 @@ function buildXmp(videoOffset, videoLength, imageLength, presentation = 0) {
     xmlns:Item="http://ns.google.com/photos/1.0/container/item/"
    GCamera:MicroVideo="1"
    GCamera:MicroVideoVersion="1"
-   GCamera:MicroVideoOffset="${videoOffset}"
-   GCamera:MicroVideoPresentationTimestampUs="${presentation}">
+   GCamera:MicroVideoOffset="${videoLengthFromEof}"
+   GCamera:MicroVideoPresentationTimestampUs="0"
+   GCamera:MotionPhoto="1"
+   GCamera:MotionPhotoVersion="1"
+   GCamera:MotionPhotoPresentationTimestampUs="0">
    <Container:Directory>
     <rdf:Seq>
      <rdf:li rdf:parseType="Resource">
       <Container:Item
        Item:Mime="image/jpeg"
        Item:Semantic="Primary"
-       Item:Length="${imageLength}"
-       Item:Padding="0"/>
+       Item:Length="${primaryLength}"
+       Item:Padding="${primaryPadding}"/>
      </rdf:li>
      <rdf:li rdf:parseType="Resource">
       <Container:Item
        Item:Mime="video/mp4"
        Item:Semantic="MotionPhoto"
-       Item:Length="${videoLength}"
+       Item:Length="${videoLengthFromEof}"
        Item:Padding="0"/>
      </rdf:li>
     </rdf:Seq>
    </Container:Directory>
   </rdf:Description>
  </rdf:RDF>
-</x:xmpmeta>
-<?xpacket end="w"?>`;
+</x:xmpmeta>`;
   return Buffer.from(xmp, 'utf8');
 }
 
@@ -477,16 +624,85 @@ function app1Xmp(xmp) {
   return Buffer.concat([head, payload]);
 }
 
-function injectXmp(jpg, xmpSeg) {
-  const parts = [Buffer.from([0xff, 0xd8]), xmpSeg];
-  for (const [m, s, e] of jpegSegments(jpg)) {
-    if (m === 0xe1) {
-      const L = (jpg[s + 2] << 8) | jpg[s + 3];
-      if (jpg.slice(s + 4, s + 4 + XMP_NS.length).equals(XMP_NS)) continue; // 丢旧 XMP
-    }
-    parts.push(jpg.slice(s, e));
+/** SOI + 我们的 EXIF + 我们的 XMP + 原图其余段（丢掉原有 EXIF/XMP）。 */
+function inject(jpg, exifSeg, xmpSeg) {
+  const parts = [Buffer.from([0xff, 0xd8]), exifSeg, xmpSeg];
+  for (const s of jpegSegments(jpg)) {
+    if (isXmpApp1(jpg, s) || isExifApp1(jpg, s)) continue;
+    parts.push(jpg.slice(s[1], s[2]));
   }
   return Buffer.concat(parts);
+}
+
+/* ------------------------------ 三星 SEF -------------------------------- */
+
+/** SEF 块头：00 00 | type(u16 LE) | nameLen(u32 LE) | name。 */
+function sefHeader(type, name) {
+  const nb = Buffer.from(name, 'latin1');
+  const o = Buffer.alloc(8 + nb.length);
+  o[0] = 0x00; o[1] = 0x00;
+  o.writeUInt16LE(type & 0xffff, 2);
+  o.writeUInt32LE(nb.length, 4);
+  nb.copy(o, 8);
+  return o;
+}
+
+/** 完整的 SEF 块 = 块头 + 数据。 */
+function sefBlock(type, name, data) {
+  return Buffer.concat([sefHeader(type, name), data]);
+}
+
+function sefRecord(type, offset, length) {
+  const o = Buffer.alloc(12);
+  o[0] = 0x00; o[1] = 0x00;
+  o.writeUInt16LE(type & 0xffff, 2);
+  o.writeUInt32LE(offset >>> 0, 4);
+  o.writeUInt32LE(length >>> 0, 8);
+  return o;
+}
+
+function buildSamsung(jpg, mp4) {
+  const { w, h } = jpegSize(jpg);
+  const exifSeg = buildExifApp1(w, h, readExifOrientation(jpg));
+
+  const utcBlock = sefBlock(SEF_IMAGE_UTC_DATA, 'Image_UTC_Data', Buffer.from(String(Date.now()), 'latin1'));
+  const modeBlock = sefBlock(SEF_CAMERA_CAPTURE_MODE, 'Camera_Capture_Mode_Info', Buffer.from('1', 'latin1'));
+  const videoHdr = sefHeader(SEF_MOTION_PHOTO_DATA, 'MotionPhoto_Data');
+  const verBlock = sefBlock(SEF_MOTION_PHOTO_VERSION, 'MotionPhoto_Version', Buffer.from('mpv3', 'latin1'));
+
+  const count = 4;
+  const sefhLen = 12 + count * 12;                    // "SEFH" + version + count + 记录
+  const trailerLen = verBlock.length + sefhLen + 4 + 4; // + 长度字段 + "SEFT"
+
+  // XMP 里的数字只取决于下面的常量，和 XMP 自身长度无关，所以一遍就够
+  const padding = utcBlock.length + modeBlock.length + videoHdr.length;
+  const itemLength = mp4.length + trailerLen;
+
+  const body = inject(jpg, exifSeg, app1Xmp(buildXmp(itemLength, 0, padding)));
+
+  let pos = body.length;
+  const utcStart = pos; pos += utcBlock.length;
+  const modeStart = pos; pos += modeBlock.length;
+  const videoBlockStart = pos;
+  const videoStart = pos + videoHdr.length;
+  pos = videoStart + mp4.length;
+  const verStart = pos; pos += verBlock.length;
+  const sefhPos = pos;
+
+  const idx = Buffer.alloc(sefhLen);
+  idx.write('SEFH', 0, 'latin1');
+  idx.writeUInt32LE(SEFH_VERSION, 4);
+  idx.writeUInt32LE(count, 8);
+  sefRecord(SEF_IMAGE_UTC_DATA, sefhPos - utcStart, utcBlock.length).copy(idx, 12);
+  sefRecord(SEF_CAMERA_CAPTURE_MODE, sefhPos - modeStart, modeBlock.length).copy(idx, 24);
+  sefRecord(SEF_MOTION_PHOTO_DATA, sefhPos - videoBlockStart, videoHdr.length + mp4.length).copy(idx, 36);
+  sefRecord(SEF_MOTION_PHOTO_VERSION, sefhPos - verStart, verBlock.length).copy(idx, 48);
+
+  const tail = Buffer.alloc(8);
+  tail.writeUInt32LE(sefhLen, 0);
+  tail.write('SEFT', 4, 'latin1');
+
+  return Buffer.concat([body, utcBlock, modeBlock, videoHdr, mp4, verBlock, idx, tail]);
 }
 
 function isFaststart(mp4) {
@@ -495,28 +711,104 @@ function isFaststart(mp4) {
   return moov === -1 || mdat === -1 || moov < mdat;
 }
 
-function buildMotionPhoto(coverPath, videoPath, outPath) {
-  const jpg = fs.readFileSync(coverPath);
-  if (jpg[0] !== 0xff || jpg[1] !== 0xd8) throw new Error('封面不是 JPEG');
-  const mp4 = fs.readFileSync(videoPath);
-  const vlen = mp4.length;
+/** 合成：返回成品字节。jpg 必须是 JPEG，mp4 为实况视频。
+ *  @param {boolean} samsung true 用三星 SEFT 布局，false 用通用布局（视频结束于文件末尾） */
+function buildMotionPhoto(jpg, mp4, samsung = false) {
+  if (jpg.length < 2 || jpg[0] !== 0xff || jpg[1] !== 0xd8) throw new Error('封面不是 JPEG');
 
-  let body = injectXmp(jpg, app1Xmp(buildXmp(vlen, vlen, 0)));
-  const imgLen = body.length;
-  body = injectXmp(jpg, app1Xmp(buildXmp(vlen, vlen, imgLen)));
-  if (body.length !== imgLen) {
-    body = injectXmp(jpg, app1Xmp(buildXmp(vlen, vlen, body.length)));
+  if (samsung) {
+    const buf = buildSamsung(jpg, mp4);
+    return {
+      buf,
+      imagePart: buf.length - mp4.length,
+      videoLen: mp4.length,
+      total: buf.length,
+      faststart: isFaststart(mp4),
+      samsung: true,
+    };
   }
-  const blob = Buffer.concat([body, mp4]);
-  fs.writeFileSync(outPath, blob);
-  return { imagePart: body.length, videoLen: vlen, total: blob.length, faststart: isFaststart(mp4) };
+
+  const vlen = mp4.length;
+  const { w, h } = jpegSize(jpg);
+  const exifSeg = buildExifApp1(w, h, readExifOrientation(jpg));
+
+  // Item:Length 的位数会反过来影响总长，迭代到长度稳定为止
+  let body = null;
+  let imgLen = 0;
+  for (let pass = 0; pass < 5; pass++) {
+    const b = inject(jpg, exifSeg, app1Xmp(buildXmp(vlen, imgLen, 0)));
+    if (body && b.length === body.length) { body = b; break; }
+    body = b;
+    imgLen = b.length;
+  }
+
+  const buf = Buffer.concat([body, mp4]);
+  return {
+    buf,
+    imagePart: body.length,
+    videoLen: vlen,
+    total: buf.length,
+    faststart: isFaststart(mp4),
+    samsung: false,
+  };
 }
 
 /* ------------------------------ 主流程 ---------------------------------- */
+
+/* 解析命令行：位置参数仍是「链接 [输出目录]」，另外支持几个开关。
+ *   --samsung / --format=samsung   强制三星 SEFT 布局（Galaxy S/Note/Z/A 系列）
+ *   --google  / --format=google    强制通用布局（默认；小米 / OPPO / vivo / Google 相册）
+ *   --video / --no-video           是否另存一份能直接播放的 mp4（默认开）
+ * 环境变量 DY_FORMAT / DY_NO_VIDEO 作用相同，命令行优先。 */
+function parseArgs(argv) {
+  const opt = { samsung: false, video: true, help: false };
+  const pos = [];
+  for (const a of argv) {
+    const s = String(a);
+    // 分享文案里可能带 "--"，含链接的一律当位置参数，别误判成开关
+    const looksLikeLink = /https?:\/\//i.test(s);
+    if (s === '-h' || s === '--help') opt.help = true;
+    else if (s === '--samsung') opt.samsung = true;
+    else if (s === '--google') opt.samsung = false;
+    else if (/^--format=/i.test(s)) {
+      const v = s.split('=')[1].toLowerCase();
+      if (v === 'samsung') opt.samsung = true;
+      else if (v === 'google' || v === 'general' || v === 'common') opt.samsung = false;
+      else { bad(`未知的格式：${v}（只支持 samsung / google）`); process.exit(2); }
+    }
+    else if (s === '--no-video') opt.video = false;
+    else if (s === '--video') opt.video = true;
+    else if (s.startsWith('--') && !looksLikeLink) { bad(`未知参数：${s}（用 --help 看用法）`); process.exit(2); }
+    else pos.push(s);
+  }
+  if (process.env.DY_FORMAT && !argv.some((x) => /^--format=/i.test(String(x)))) {
+    opt.samsung = /samsung/i.test(process.env.DY_FORMAT);
+  }
+  if (process.env.DY_NO_VIDEO === '1' && !argv.includes('--video')) opt.video = false;
+  return { opt, link: pos[0], outArg: pos[1] };
+}
+
+function printHelp() {
+  log(`${C.bold}抖音图文实况 → Motion Photo${C.reset}
+
+用法:
+  douyin_live [选项] ["<抖音链接>"] [输出目录]
+
+选项:
+  --samsung              三星 SEFT 布局（Galaxy S / Note / Z / A 系列）
+  --google               通用布局（默认；小米 / OPPO / vivo / Google 相册）
+  --format=samsung|google  同上，二选一
+  --video                另存一份可直接播放的 mp4（默认开）
+  --no-video             不另存 mp4
+  -h, --help             显示本说明
+
+不给链接时：剪贴板里有抖音链接就直接用，否则提示粘贴。`);
+}
+
 async function main() {
-  const args = process.argv.slice(2);
-  let link = args[0];
-  let outArg = args[1];
+  const { opt, link: argLink, outArg } = parseArgs(process.argv.slice(2));
+  if (opt.help) { printHelp(); process.exit(0); }
+  let link = argLink;
 
   if (!link) {
     // 优先：剪贴板里已经有链接就直接用（最省事的一键体验）
@@ -766,8 +1058,10 @@ async function main() {
     process.exit(1);
   }
   ok(`ffmpeg: ${ff}`);
+  ok(`实况格式：${opt.samsung ? '三星 SEFT' : '通用'}；另存独立视频：${opt.video ? '开' : '关'}`);
 
   let fail = 0;
+  let vids = 0;
   for (const m of manifest) {
     const img = path.join(rawDir, `${m.base}.jpg`);
     const vid = path.join(rawDir, `${m.base}.mp4`);
@@ -786,10 +1080,21 @@ async function main() {
       continue;
     }
     try {
+      const jpgBuf = fs.readFileSync(img);
+      const mp4Buf = fs.readFileSync(fsmp4);
       const fname = buildFileName(author, m.base);
-      const out = path.join(finalDir, fname);
-      const info = buildMotionPhoto(img, fsmp4, out);
-      ok(`${fname}  ${kb(info.total)}  (图 ${kb(info.imagePart)} + 视频 ${kb(info.videoLen)})`);
+      const info = buildMotionPhoto(jpgBuf, mp4Buf, opt.samsung);
+      fs.writeFileSync(path.join(finalDir, fname), info.buf);
+      ok(`${fname}  ${kb(info.total)}  (图 ${kb(info.imagePart)} + 视频 ${kb(info.videoLen)}，${info.samsung ? '三星格式' : '通用格式'})`);
+
+      // 另存一份能直接播放的 mp4 —— 有些机型（如 vivo）相册不解析第三方动态照片，
+      // 实况只显示成静态图，这份视频不依赖任何厂商解析，点开就能看。
+      if (opt.video) {
+        const vname = buildFileName(author, m.base, 'VID', '.mp4');
+        fs.copyFileSync(fsmp4, path.join(finalDir, vname));
+        vids++;
+        ok(`${vname}  ${kb(mp4Buf.length)}  (独立视频，可直接播放)`);
+      }
     } catch (e) {
       bad(`${m.base} 合成失败: ${e.message}`);
       fail++;
@@ -798,8 +1103,10 @@ async function main() {
 
   log(`\n${C.green}${C.bold}== 完成${C.reset}`);
   const outs = fs.readdirSync(finalDir).filter((f) => f.endsWith('.jpg'));
-  outs.forEach((f) => log('  ' + path.join(finalDir, f)));
+  const outsMp4 = fs.readdirSync(finalDir).filter((f) => f.endsWith('.mp4'));
+  [...outs, ...outsMp4].forEach((f) => log('  ' + path.join(finalDir, f)));
   log(`\n输出目录: ${finalDir}`);
+  if (vids) log(`${C.dim}实况在部分机型（如 vivo）相册里只显示静态图，这时旁边的 VID_*.mp4 可以直接点开播放。${C.reset}`);
   if (fail) warn(`有 ${fail} 项失败，见上方日志`);
   log(`\n${C.dim}内容版权归原作者所有，仅供个人欣赏，请勿商用或转发。${C.reset}`);
   log(`${C.dim}不建议在抖音原作者评论区回复或提及本工具。${C.reset}`);

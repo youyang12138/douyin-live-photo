@@ -41,7 +41,10 @@ npx playwright install chromium
 
 node douyin_live.js "https://v.douyin.com/xxxxx/"
 node douyin_live.js "https://v.douyin.com/xxxxx/" ~/Desktop/实况   # 指定输出目录
+node douyin_live.js --samsung "https://v.douyin.com/xxxxx/"       # 三星手机用 SEFT 布局
+node douyin_live.js --no-video "https://v.douyin.com/xxxxx/"      # 不另存独立 mp4
 node douyin_live.js                                              # 交互式 / 读剪贴板
+node douyin_live.js --help                                       # 全部开关
 ```
 
 需要 Node.js 18+ 和 ffmpeg（放进 `PATH`，或设环境变量 `FFMPEG`）。
@@ -64,10 +67,15 @@ Release 里另有单独的 `douyin_live.exe`（83MB），它只含**代码 + Nod
 短链 → 浏览器加载 PC 站 note 页 → 从 SSR 提取图片项
      → 会话内下载无水印原图 + 实况视频 → ffmpeg 重封装
      → 合成 Motion Photo（MVIMG_xx.jpg）
+     → 另存一份可直接播放的 mp4（VID_xx.mp4，--no-video 可关）
 ```
 
-输出是**单个 JPEG 文件**：图片本体 + 尾部追加的 MP4 + XMP 元数据（`GCamera:MicroVideo`）。
+输出是**单个 JPEG 文件**：图片本体 + 尾部追加的 MP4 + EXIF（小米要求的 `0x8897`）
++ XMP 元数据（Google V1 `GCamera:MicroVideo` 与 V2 `GCamera:MotionPhoto` 两套都写）。
 安卓相册识别到这段元数据就把视频当实况播。
+
+`VID_xx.mp4` 是给「相册不解析第三方动态照片」的机型（比如 vivo）准备的：
+实况在那种相册里只是一张静态图，旁边这份视频不依赖任何厂商解析，点开就能看。
 
 ---
 
@@ -105,6 +113,20 @@ PC 站的 `aweme/post` 接口有时返回的是作者其他作品，不含目标
 
 **7. 视频必须 faststart**
 `moov` 必须在 `mdat` 之前，否则部分相册播不了。用 `ffmpeg -c copy -movflags +faststart` 重封装。
+
+**8. 光把 XMP 写对是不够的，各家相册还有自己的硬门槛**
+- **小米（MIUI）**：相册的 `ExifUtil.isMotionPhoto()` 只看 EXIF 子 IFD 里的厂商标签
+  `0x8897`（BYTE，值必须为 1）。没有这个标签，相册**根本不去读 XMP**，
+  文件结构再标准也只是一张静态图。
+- **三星**：不认「视频结束于文件末尾」，靠文件尾部的 `SEFT` 索引定位视频。
+  所以有 `--samsung` 这套独立布局（Google V2 XMP + SEF 尾部一起写，
+  结构逆向自 Galaxy Tab S9 / S20FE 真机原片）。
+- **vivo / AOSP**：`SpecialFormatDetector` 取 XMP 解析器的**第一个 token** 判断是否为
+  `x:xmpmeta`，前面有 `<?xpacket ...?>` 处理指令就直接判否 —— 所以 XMP 不带 xpacket 头。
+
+**9. 有些机型干脆不解析第三方动态照片**
+vivo 的相册在 `ro.vivo.camera.livephoto.version` 不存在时直接关闭第三方解析（`ro.` 属性只读）。
+这不是文件格式问题，所以默认会另存一份 `VID_xx.mp4` 兜底。
 
 ---
 
@@ -181,9 +203,14 @@ npx playwright install chromium
 
 ## 导入手机
 
-**安卓**（小米 / OPPO / vivo / 三星 / Google 相册）：把 `MVIMG_xx.jpg` 传到手机，
+**安卓通用**（小米 / OPPO / Google 相册等）：把 `MVIMG_xx.jpg` 传到手机，
 用相册打开，长按图片或点左上角图标即可播放。
 ⚠️ 别用微信/QQ 传——聊天软件会重新压缩图片并丢掉尾部视频。
+
+**三星**（Galaxy S / Note / Z / A 系列）：用 `--samsung` 重新生成，三星相册只认 SEFT 尾部索引。
+
+**vivo**：相册不解析第三方动态照片，实况只显示静态图（系统限制）。
+直接看同目录的 `VID_xx.mp4`。
 
 **iPhone**：单文件 Motion Photo 导入「照片」App 会被拆成「图片 + 视频」两项，
 这是 iOS 的限制，不是文件问题。想要真正的 Live Photo 需要 `.MOV + .JPG` 配对导入
