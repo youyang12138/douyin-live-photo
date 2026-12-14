@@ -249,9 +249,8 @@ function normalize(html) {
     .replace(/&#38;/g, '&');
 }
 
-/* 丢掉被污染出来的垃圾 query 参数（参数名必须只含合法字符）。
- * 早期版本没有这一步，抽出来的地址尾巴上常带着 &quot;); 之类的垃圾，
- * 签名因此失效，所有图片请求 403 —— 曾被误判成「CDN 风控」。 */
+/* 丢掉被污染出来的垃圾 query 参数（参数名必须只含合法字符），
+ * 并把 query 的「值」重新编码 —— 见下面 encodeQueryValue 的注释。 */
 function cleanUrl(u) {
   try {
     const q = u.indexOf('?');
@@ -262,11 +261,34 @@ function cleanUrl(u) {
       const eq = kv.indexOf('=');
       const key = eq >= 0 ? kv.slice(0, eq) : kv;
       return /^[A-Za-z0-9_.-]+$/.test(key);
+    }).map((kv) => {
+      const eq = kv.indexOf('=');
+      return eq >= 0 ? kv.slice(0, eq) + '=' + encodeQueryValue(kv.slice(eq + 1)) : kv;
     });
     return keep.length ? base + '?' + keep.join('&') : base;
   } catch (e) {
     return null;
   }
+}
+/* query 值里必须重新编码的字符。
+ * 起因（2026-12-14 实测）：normalize() 会把整页的 %XX 都解码掉，而抖音图片 CDN 的
+ * x-signature 是 base64、常带 '=' 填充 —— 解码成裸 '=' 后 CDN 校验不过，直接 403。
+ * 同一个地址：x-signature=...M%3D → 200/914KB，x-signature=...M= → 403/238B。
+ * 浏览器实际发的就是编码版，所以这里把值里必须编码的字符编码回去。
+ * 注意：输入必须是 normalize() 之后的地址 —— 那时 %XX 已解码过一次，这里再编码
+ * 回去才是无损往返；直接喂未解码的地址会把 %3D 变成 %253D。 */
+const MUST_ESCAPE = new Set(['%', '+', '=', '#', ' ', '"', '<', '>', '{', '}', '|', '\\', '^', '`']);
+function encodeQueryValue(v) {
+  let out = '';
+  for (const ch of v) {
+    if (MUST_ESCAPE.has(ch)) {
+      out += Array.from(Buffer.from(ch, 'utf8'))
+        .map((b) => '%' + b.toString(16).toUpperCase().padStart(2, '0')).join('');
+    } else {
+      out += ch;
+    }
+  }
+  return out;
 }
 const cleanAll = (arr) => [...new Set(arr.map(cleanUrl).filter(Boolean))];
 
