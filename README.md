@@ -5,9 +5,12 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)]()
 [![Release](https://img.shields.io/github/v/release/youyang12138/douyin-live-photo?label=release)](https://github.com/youyang12138/douyin-live-photo/releases)
 
-把抖音图文里的**实况照片**扒出来，做成手机相册能直接播放的**动态照片**（Motion Photo）。
+一个抖音链接丢进去，自动识别类型：
 
-复制链接 → 双击程序 → 拿到 `MVIMG_xx.jpg` 单文件，拖进手机相册就是实况。
+- **图文实况** → 扒出实况照片，做成手机相册能直接播放的**动态照片**（`MVIMG_xx.jpg`，Motion Photo）
+- **普通视频** → 直接下载最高码率的 mp4（`VID_作者_描述.mp4`，实测优先 1080p）
+
+复制链接 → 双击程序 → 成品在 `out/<作品ID>/final/`，跑完自动弹文件夹。
 不需要「两个文件一起选中」配对，也不需要装任何 App。
 
 已在安卓（小米 / OPPO / vivo / 三星 / Google 相册）真机验证。
@@ -39,10 +42,10 @@ cd douyin-live-photo
 npm i
 npx playwright install chromium
 
-node douyin_live.js "https://v.douyin.com/xxxxx/"
+node douyin_live.js "https://v.douyin.com/xxxxx/"                 # 图文→实况图 / 视频→mp4，自动分流
 node douyin_live.js "https://v.douyin.com/xxxxx/" ~/Desktop/实况   # 指定输出目录
-node douyin_live.js --samsung "https://v.douyin.com/xxxxx/"       # 三星手机用 SEFT 布局
-node douyin_live.js --no-video "https://v.douyin.com/xxxxx/"      # 不另存独立 mp4
+node douyin_live.js --samsung "https://v.douyin.com/xxxxx/"       # 三星手机用 SEFT 布局（仅图文）
+node douyin_live.js --no-video "https://v.douyin.com/xxxxx/"      # 图文不另存独立 mp4
 node douyin_live.js                                              # 交互式 / 读剪贴板
 node douyin_live.js --help                                       # 全部开关
 ```

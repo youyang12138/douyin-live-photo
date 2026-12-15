@@ -186,6 +186,70 @@ async function resolveAwemeId(input) {
   return any ? any[1] : null;
 }
 
+/* ------------------- 作品类型判定 + 普通视频直链 ------------------------- *
+ * 一个短链进来，可能是「图文实况」也可能是「普通视频」，两者做法完全不同：
+ *   - 图文：从页面里抠 clipType 块，把每张图的实况视频合进 JPEG
+ *   - 视频：拿到 play_addr 最高码率，直接存一个 mp4
+ * 判定依据必须在**真浏览器页面上下文**里 fetch detail 接口：
+ * 裸 HTTP 打这个接口会被 ArgusSecurityPlugin 403（Uifid Not Found）。
+ * 实测（2026-12-15）：视频 bit_rate 非空且 duration>0；图文两者皆空/0。
+ */
+const DETAIL_API = (id) =>
+  'https://www.douyin.com/aweme/v1/web/aweme/detail/?device_platform=webapp&aid=6383' +
+  '&channel=channel_pc_web&aweme_id=' + id +
+  '&version_code=190500&version_name=19.5.0&cookie_enabled=true&platform=PC' +
+  '&browser_name=Edge&browser_version=126.0.0.0&browser_language=zh-CN' +
+  '&browser_platform=Win32&os=Windows&os_version=10&screen_width=2560&screen_height=1440';
+
+async function fetchDetail(page, id) {
+  try {
+    const txt = await page.evaluate(async (u) => {
+      const r = await fetch(u, { credentials: 'include' });
+      return await r.text();
+    }, DETAIL_API(id));
+    if (!txt || !txt.includes('aweme_detail')) return null;
+    const j = JSON.parse(txt);
+    return j.aweme_detail || (Array.isArray(j.aweme_details) && j.aweme_details[0]) || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/* 从 aweme_detail 里挑最高码率的播放地址。
+ * 优先 1080 档（gear_name 含 1080），其余按 bit_rate 数值降序。 */
+function pickBestVideo(ad) {
+  const v = ad.video || {};
+  const urlsOf = (o) => (o && Array.isArray(o.url_list) ? o.url_list : []);
+  const brs = Array.isArray(v.bit_rate) ? v.bit_rate : [];
+  let best = null;
+  for (const b of brs) {
+    const u = urlsOf(b.play_addr)[0];
+    if (!u) continue;
+    const gear = String(b.gear_name || '');
+    const score = (b.bit_rate || 0) + (/1080/.test(gear) ? 1e9 : 0);
+    if (!best || score > best.score) {
+      best = { url: u, score, gear, w: b.width || v.width || 0, h: b.height || v.height || 0 };
+    }
+  }
+  const fallback = urlsOf(v.play_addr)[0] || '';
+  return {
+    playUrl: best ? best.url : fallback,
+    gear: best ? best.gear : '',
+    width: (best && best.w) || v.width || 0,
+    height: (best && best.h) || v.height || 0,
+    duration: v.duration || 0,
+    bitRateCount: brs.length,
+  };
+}
+
+/* 判断是不是普通视频（而非图文实况）：
+ * 视频有码率档位且时长 > 1 秒；图文 duration=0、bit_rate 为空、有 images[]。 */
+function isPlainVideo(ad, vi) {
+  if (!ad || !vi) return false;
+  if (vi.duration > 1000 && vi.bitRateCount > 0 && vi.playUrl) return true;
+  return vi.duration > 1000 && (ad.images || []).length === 0 && vi.playUrl && !/douyinstatic\.com\/obj\//.test(vi.playUrl);
+}
+
 /* 从剪贴板读取（Windows: PowerShell Get-Clipboard） */
 function readClipboard() {
   if (process.platform !== 'win32') return '';
@@ -811,7 +875,11 @@ function parseArgs(argv) {
 }
 
 function printHelp() {
-  log(`${C.bold}抖音图文实况 → Motion Photo${C.reset}
+  log(`${C.bold}抖音实况 / 视频 → Motion Photo 或 MP4${C.reset}
+
+一个链接自动分流：
+  图文实况 → 合成 Motion Photo（+ 独立 VID_*.mp4）
+  普通视频 → 直接下载最高码率 mp4（VID_作者_描述.mp4）
 
 用法:
   douyin_live [选项] ["<抖音链接>"] [输出目录]
@@ -877,7 +945,51 @@ async function main() {
   });
   const page = await ctx.newPage();
 
-  step(2, '加载抖音 PC 站 note 页');
+  /* ---- 分流：先判作品类型，普通视频直接下 mp4，图文才走实况合成 ---- *
+   * detail 接口要在真浏览器页面里带 cookie 请求，所以先访问首页种下 Uifid。 */
+  step(2, '判断作品类型（普通视频 / 图文实况）');
+  await page.goto('https://www.douyin.com/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+  await page.waitForTimeout(2500);
+  const ad = await fetchDetail(page, ID);
+  const vinfo = ad ? pickBestVideo(ad) : null;
+
+  if (ad && isPlainVideo(ad, vinfo)) {
+    ok(`普通视频作品：${vinfo.width}x${vinfo.height} ${Math.round(vinfo.duration / 1000)}s，${vinfo.bitRateCount} 档码率，选中 ${vinfo.gear || '默认'}`);
+    const au = ad.author || {};
+    const author = { nickname: au.nickname || '', uid: String(au.uid || ''), secUid: au.sec_uid || '' };
+    if (author.nickname) ok(`作者: ${author.nickname}${author.uid ? '  (uid ' + author.uid + ')' : ''}`);
+
+    step(3, '下载视频（play_addr 最高码率）');
+    const vbuf = await fetchBuf(ctx, vinfo.playUrl, 20000, 4);
+    if (!vbuf || !(vbuf[0] === 0x00 && vbuf[2] === 0x00)) {
+      bad('视频下载失败或不是有效 mp4');
+      await browser.close();
+      process.exit(1);
+    }
+    const desc = safeName((ad.desc || '').split('\n')[0], 14);
+    const parts = [author.nickname ? safeName(author.nickname) : '', author.uid, desc].filter(Boolean);
+    const vname = 'VID_' + (parts.length ? parts.join('_') : ID) + '.mp4';
+    fs.writeFileSync(path.join(finalDir, vname), vbuf);
+    fs.writeFileSync(path.join(outDir, 'detail.json'), JSON.stringify({
+      awemeId: ID, author, desc: ad.desc, duration: vinfo.duration,
+      width: vinfo.width, height: vinfo.height, gear: vinfo.gear, playUrl: vinfo.playUrl,
+    }, null, 1));
+
+    log(`\n${C.green}${C.bold}== 完成（普通视频）${C.reset}`);
+    log('  ' + path.join(finalDir, vname) + `  ${kb(vbuf.length)}`);
+    log(`\n输出目录: ${finalDir}`);
+    log(`\n${C.dim}内容版权归原作者所有，仅供个人欣赏，请勿商用或转发。${C.reset}`);
+    log(`${C.dim}不建议在抖音原作者评论区回复或提及本工具。${C.reset}`);
+    if (author.secUid) log(`${C.dim}原作者主页: https://www.iesdouyin.com/share/user/${author.secUid}${C.reset}`);
+    await browser.close();
+    if (process.platform === 'win32' && process.env.DY_NO_OPEN !== '1') {
+      spawnSync('explorer', [finalDir], { detached: true, stdio: 'ignore' });
+    }
+    process.exit(0);
+  }
+  ok(ad ? '图文实况作品，走实况合成流程' : 'detail 判定不可用，退回页面解析');
+
+  step(3, '加载抖音 PC 站 note 页（图文）');
   const url = `https://www.douyin.com/note/${ID}`;
 
   /* 兜底：把页面自己加载到的图片字节存下来。
@@ -980,7 +1092,7 @@ async function main() {
   fs.writeFileSync(path.join(outDir, 'page.html'), html);
   const items = [...merged.values()];
 
-  step(3, '从页面提取图片项');
+  step(4, '从页面提取图片项');
   const real = items;
   if (!real.length) {
     bad('没有提取到图片项 —— 可能是普通视频作品，或页面被风控拦截');
@@ -1002,7 +1114,7 @@ async function main() {
   }
   fs.writeFileSync(path.join(outDir, 'items.json'), JSON.stringify({ author, items }, null, 1));
 
-  step(4, '在浏览器会话内下载静图 + 实况视频');
+  step(5, '在浏览器会话内下载静图 + 实况视频');
   const manifest = [];
   let imgFail = 0;
   for (let i = 0; i < real.length; i++) {
@@ -1069,11 +1181,11 @@ async function main() {
     process.exit(1);
   }
 
-  step(5, 'WebP 转 JPG');
+  step(6, 'WebP 转 JPG');
   try { await webpToJpg(page, rawDir); } catch (e) { warn('转换出错：' + e.message); }
   await browser.close();
 
-  step(6, '合成 Motion Photo');
+  step(7, '合成 Motion Photo');
   const ff = findFfmpeg();
   if (!ff) {
     bad('找不到 ffmpeg：请把 ffmpeg.exe 放到本目录或 ffmpeg/ 子目录，或设置环境变量 FFMPEG');
