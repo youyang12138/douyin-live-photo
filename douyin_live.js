@@ -463,6 +463,28 @@ function extractItems(html) {
       live_photo_type: grab('livePhotoType', blk),
     });
   }
+
+  // 纯静态图文兜底：这种作品没有 clipType（只有实况图才有），上面的锚点循环
+  // 会得到 0 项，被误判成「普通视频」而抓不到。但图片地址仍带 dy-aweme-images
+  // 等标记，globalByUri 已按 key 分好组 —— 每个 key 就是一张图，逐张存静图即可。
+  // 视频页只有 pcweb_cover 封面，不含这些标记，globalByUri 为空，不会误判。
+  if (!results.length) {
+    for (const [uri, urls] of globalByUri) {
+      const image_urls = cleanAll(urls);
+      if (!image_urls.length) continue;
+      results.push({
+        uri,
+        image_urls,
+        video_urls: [],
+        play_api: [],
+        width: null,
+        height: null,
+        duration: null,
+        clip_type: null,
+        live_photo_type: null,
+      });
+    }
+  }
   return results;
 }
 
@@ -935,8 +957,9 @@ async function main() {
   fs.mkdirSync(rawDir, { recursive: true });
   fs.mkdirSync(finalDir, { recursive: true });
 
-  const browser = await chromium.launch({ headless: true, channel: 'chromium' }).catch(() =>
-    chromium.launch({ headless: true }),
+  // --mute-audio：页面为了渲染出视频源需要自动播放，但提取时不要让播放器出声。
+  const browser = await chromium.launch({ headless: true, channel: 'chromium', args: ['--mute-audio'] }).catch(() =>
+    chromium.launch({ headless: true, args: ['--mute-audio'] }),
   );
   const ctx = await browser.newContext({
     userAgent: UA,
@@ -1025,11 +1048,13 @@ async function main() {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch((e) => warn('goto: ' + e.message));
     await page.waitForTimeout(round === 1 ? 9000 : 6000);
     html = await page.content();
-    if (!/clipType/.test(html) && round < ROUNDS) {
-      warn(`第 ${round} 轮未取到实况数据，重试…`);
+    // 不能只看 clipType：纯静态图文没有这个字段（只有实况图才有），
+    // 但 extractItems 已能按图片 key 兜底解析，所以以「拿到图片项」为准。
+    const roundItems = extractItems(html).filter((r) => r.image_urls && r.image_urls.length);
+    if (!roundItems.length && round < ROUNDS) {
+      warn(`第 ${round} 轮未取到图片数据，重试…`);
       continue;
     }
-    const roundItems = extractItems(html).filter((r) => r.image_urls && r.image_urls.length);
     for (const it of roundItems) {
       const key = it.uri || it.image_urls[0].replace(/\?.*$/, '');
       const prev = merged.get(key);
